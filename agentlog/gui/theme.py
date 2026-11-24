@@ -22,17 +22,26 @@ PRESET_COLORS = ["#12131b", "#0e1626", "#191226", "#0f1a17",
                  "#1d1712", "#141a24"]
 
 try:
-    from PIL import Image, ImageDraw, ImageEnhance, ImageTk
+    from PIL import (Image, ImageDraw, ImageEnhance, ImageFilter, ImageTk)
     HAS_PIL = True
 except ImportError:  # pragma: no cover
     HAS_PIL = False
 
 
 class Wallpaper:
-    """Fullscreen background image, scaled to cover the window (Pillow
-    optional - without it the solid color mode is all you get)."""
+    """Window background. Three modes:
 
-    def __init__(self, path=None):
+    - "generated" (default): a light abstract wallpaper drawn at runtime
+      (soft diagonal gradient + large pastel curved bands + glossy circles,
+      MCHOSE-style) - no user file needed;
+    - "image": a user-selected picture, cover-cropped;
+    - "solid": plain color (falls back to this without Pillow).
+    """
+
+    def __init__(self, path=None, mode=None):
+        if mode is None:
+            mode = "image" if path else "generated"
+        self.mode = mode
         self.path = path
         self._img = None        # last loaded PIL image (unscaled)
         self._photo = None      # current PhotoImage (keep referenced)
@@ -40,9 +49,62 @@ class Wallpaper:
         self._size = None
         self._glass = {}        # (key, w, h) -> PhotoImage
 
+    # ---- generated light wallpaper (MCHOSE-like) -----------------------
+    _GEN_SEED = 20261124
+
+    def _generate(self, w, h):
+        """Light abstract wallpaper: soft gradient + pastel curved bands +
+        glossy circles. Drawn at quarter scale, blurred, upscaled."""
+        import random
+        sw, sh = max(160, w // 4), max(100, h // 4)
+        rnd = random.Random(self._GEN_SEED)
+        img = Image.new("RGB", (sw, sh))
+        top, bottom = (238, 240, 246), (222, 226, 236)
+        px = img.load()
+        for y in range(sh):
+            for x in range(sw):
+                t = (x + y) / (sw + sh)
+                px[x, y] = tuple(int(a + (b - a) * t)
+                                 for a, b in zip(top, bottom))
+        # large pastel curved bands (wide ellipses, heavy blur)
+        band = Image.new("RGB", (sw, sh), (0, 0, 0))
+        d = ImageDraw.Draw(band)
+        pastels = [(201, 212, 234),  # pale blue
+                   (216, 207, 232),  # pale violet
+                   (232, 210, 218),  # pale rose
+                   (204, 228, 226)]  # pale teal
+        for color in pastels:
+            cx, cy = rnd.randint(-sw // 3, sw), rnd.randint(-sh // 3, sh)
+            rx = rnd.randint(sw // 3, sw * 2 // 3)
+            ry = rnd.randint(sh // 4, sh // 2)
+            rot = rnd.randint(0, 90)
+            layer = Image.new("RGB", (sw, sh), (0, 0, 0))
+            ImageDraw.Draw(layer).ellipse(
+                [cx - rx, cy - ry, cx + rx, cy + ry], fill=color)
+            layer = layer.rotate(rot, center=(sw / 2, sh / 2))
+            band = Image.blend(band, layer, 0.5)
+        band = band.filter(ImageFilter.GaussianBlur(sw // 12))
+        img = Image.blend(img, band, 0.55)
+        # glossy circles: brighter core fading out
+        gloss = Image.new("L", (sw, sh), 0)
+        gd = ImageDraw.Draw(gloss)
+        for _ in range(3):
+            cx, cy = rnd.randint(0, sw), rnd.randint(0, sh)
+            r = rnd.randint(sh // 8, sh // 3)
+            for i in range(r, 0, -2):
+                gd.ellipse([cx - i, cy - i, cx + i, cy + i],
+                           outline=255 - int(200 * i / r))
+        gloss = gloss.filter(ImageFilter.GaussianBlur(3))
+        white = Image.new("RGB", (sw, sh), (255, 255, 255))
+        img = Image.composite(white, img, gloss.point(lambda v: v // 3))
+        return img.resize((w, h), Image.LANCZOS)
+
     def _base(self):
         if self._img is None:
-            self._img = Image.open(self.path).convert("RGB")
+            if self.mode == "image" and self.path:
+                self._img = Image.open(self.path).convert("RGB")
+            else:
+                self._img = self._generate(1600, 1000)
         return self._img
 
     def invalidate(self):
@@ -52,12 +114,14 @@ class Wallpaper:
         self._size = None
         self._glass.clear()
 
-    def photo(self, w, h):
-        """PhotoImage at window size (cover-crop), or None if unavailable.
-        Also keeps the PIL copy so glass tiles crop pixel-aligned regions."""
-        if not HAS_PIL or not self.path or w < 4 or h < 4:
+    def photo(self, w, h, dim=0.0):
+        """PhotoImage at window size (cover-crop), optionally blended
+        toward the dark chrome color (`dim`, 0.0 = original). Also keeps
+        the PIL copy for alignment. None if unavailable (solid mode /
+        no Pillow)."""
+        if not HAS_PIL or w < 4 or h < 4 or self.mode == "solid":
             return None
-        if self._size == (w, h) and self._photo is not None:
+        if self._size == (w, h, dim) and self._photo is not None:
             return self._photo
         try:
             img = self._base()
@@ -68,9 +132,12 @@ class Wallpaper:
                              Image.LANCZOS)
             x, y = (img.width - w) // 2, (img.height - h) // 2
             img = img.crop((x, y, x + w, y + h))
+            if dim > 0:
+                overlay = Image.new("RGB", img.size, "#14161f")
+                img = Image.blend(img, overlay, dim)
             self._photo_img = img
             self._photo = ImageTk.PhotoImage(img)
-            self._size = (w, h)
+            self._size = (w, h, dim)
             return self._photo
         except OSError:
             return None
@@ -118,9 +185,11 @@ class Wallpaper:
 
 
 class Card(tk.Canvas):
-    """Rounded-card container: place widgets inside `card.inner` exactly as
-    you would in a Frame - pack/grid all work. Call redraw() after the card
-    is placed/resized (bound automatically on <Configure>)."""
+    """Rounded-card container in the Invoiceeee style: the bottom layer is
+    the SHARED window wallpaper image, negatively offset so the card shows
+    exactly the wallpaper behind it (visible through the rounded corners);
+    above it an opaque rounded rectangle; widgets live in `card.inner`.
+    """
 
     RADIUS = 14
 
@@ -129,9 +198,9 @@ class Card(tk.Canvas):
         super().__init__(master, bg=master["bg"] if hasattr(master, "keys")
                          else CONTENT, highlightthickness=0, bd=0, **kw)
         self._card_bg = bg
-        self._wallpaper = None
         self._root_win = None
-        self._glass_ref = None
+        self._wp_photo = None
+        self._bg_item = self.create_image(0, 0, anchor="nw")
         self.inner = tk.Frame(self, bg=bg)
         self._win = self.create_window(0, 0, anchor="nw", window=self.inner)
         self.bind("<Configure>", lambda e: self.redraw())
@@ -139,9 +208,8 @@ class Card(tk.Canvas):
         # inner frame's requested height so pack() gives the card room
         self.inner.bind("<Configure>", self._sync_size)
 
-    def set_wallpaper(self, wallpaper, root_win):
-        """Enable the glass layer (wallpaper-backed card surface)."""
-        self._wallpaper = wallpaper
+    def set_root_win(self, root_win):
+        """Needed to compute the negative wallpaper offset."""
         self._root_win = root_win
 
     def set_colors(self, bg=None, surface=None):
@@ -156,6 +224,28 @@ class Card(tk.Canvas):
     def _sync_size(self, _e=None):
         need = self.inner.winfo_reqheight() + self.radius + 10
         self.config(height=need)
+
+    def refresh_wallpaper(self, photo):
+        """Called by the window after the wallpaper was repainted: share the
+        same PhotoImage and align it so the card 'punches through'."""
+        self._wp_photo = photo
+        if photo is not None:
+            self.itemconfigure(self._bg_item, image=photo)
+            self.after_idle(self._sync_offset)
+        else:
+            self.itemconfigure(self._bg_item, image="")
+
+    def _sync_offset(self):
+        """Offset the shared wallpaper so this card shows the region right
+        behind it (rounded corners reveal it)."""
+        if self._root_win is None:
+            return
+        try:
+            x = self.winfo_rootx() - self._root_win.winfo_rootx()
+            y = self.winfo_rooty() - self._root_win.winfo_rooty()
+            self.coords(self._bg_item, -x, -y)
+        except Exception:
+            pass
 
     def redraw(self):
         # Only remove the decorative layer (tag "card_bg") - NEVER delete
@@ -179,23 +269,10 @@ class Card(tk.Canvas):
         arc(w - r, h - r, 0, 90); arc(r, h - r, 90, 180)
         self.create_polygon(pts, smooth=True, fill=self._card_bg,
                             outline="", tags="card_bg")
-        # Glass layer: the wallpaper region behind this card, darkened,
-        # with transparent rounded corners (falls back to the flat polygon
-        # above when no image / Pillow is available).
-        if self._wallpaper is not None and self._root_win is not None:
-            try:
-                x = self.winfo_rootx() - self._root_win.winfo_rootx()
-                y = self.winfo_rooty() - self._root_win.winfo_rooty()
-                glass = self._wallpaper.glass_photo(
-                    "card%d" % id(self), (x, y, w, h), self.radius)
-                if glass is not None:
-                    self._glass_ref = glass  # keep referenced
-                    self.create_image(0, 0, anchor="nw", image=glass,
-                                      tags="card_bg")
-            except Exception:
-                pass
         self.coords(self._win, r // 2 + 8, r // 2 + 4)
         self.itemconfigure(self._win, width=w - r - 16, height=h - r - 10)
+        # stack: shared wallpaper (bottom) < rounded body < content
+        self.tag_lower(self._bg_item)
         self.tag_raise(self._win)
 
 

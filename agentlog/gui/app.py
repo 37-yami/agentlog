@@ -44,17 +44,25 @@ class AgentLogGUI:
                 root.iconbitmap(ICON_PATH)
             except Exception:
                 pass
-        # dark theme; background color is user-selectable and persisted
+        # dark theme; background is user-selectable and persisted
         cfg = self._load_gui_cfg()
         self.bg_color = cfg.get("bg_color") or theme.CONTENT
-        self.wallpaper = theme.Wallpaper(cfg.get("bg_image") or None)
+        bg_mode = cfg.get("bg_mode") or (
+            "image" if cfg.get("bg_image") else "generated")
+        self.wallpaper = theme.Wallpaper(path=cfg.get("bg_image") or None,
+                                         mode=bg_mode)
         self._cards = []
         self._wp_label = tk.Label(self.root, bd=0)
         self._wp_label.place(x=0, y=0, relwidth=1, relheight=1)
         self._wp_job = None
         self._apply_theme()
         self._build_widgets()
+        for card in self._cards:
+            card.set_root_win(self.root)
         self.root.bind("<Configure>", self._on_resized)
+        # first paint fallback: <Configure> can fire before geometry is
+        # settled, so schedule an unconditional repaint shortly
+        self.root.after(150, self._repaint_wallpaper)
         self.refresh_status()
         self.refresh_exports()
         # refresh status periodically
@@ -94,37 +102,35 @@ class AgentLogGUI:
 
     def _repaint_wallpaper(self):
         self._wp_job = None
+        dim = 0.30 if self.wallpaper.mode == "image" else 0.12
         photo = self.wallpaper.photo(self.root.winfo_width(),
-                                     self.root.winfo_height())
+                                     self.root.winfo_height(), dim=dim)
         if photo is not None:
             self._wp_label.configure(image=photo, bg=self.bg_color)
             self._wp_label.image = photo
         else:
             self._wp_label.configure(image="", bg=self.bg_color)
-        # Image mode: panels become darkened-wallpaper glass and every
-        # surface color is derived from the image (fusion), so the picture
-        # stays visible through the card corners, gaps and card surfaces.
-        fusion = self.wallpaper.fusion_colors() if photo is not None else None
-        theme.apply_dark_theme(self.root, self.bg_color, surface=fusion)
-        card_surface = fusion[0] if fusion else theme.CARD
+        theme.apply_dark_theme(self.root, self.bg_color)
         for card in getattr(self, "_cards", []):
-            if photo is not None:
-                card.set_wallpaper(self.wallpaper, self.root)
-            else:
-                card.set_wallpaper(None, None)
-            card.set_colors(bg=self.bg_color, surface=card_surface)
+            card.refresh_wallpaper(photo if photo is not None else None)
+            card.set_colors(bg=self.bg_color, surface=theme.CARD)
             card.redraw()
 
     def set_background(self, color):
         self.bg_color = color
-        self.wallpaper.path = None   # solid color overrides the image
+        self.wallpaper = theme.Wallpaper(mode="solid")
         self._apply_theme()
-        self._save_gui_cfg(bg_color=color, bg_image="")
+        self._save_gui_cfg(bg_color=color, bg_mode="solid", bg_image="")
 
     def set_background_image(self, path):
-        self.wallpaper = theme.Wallpaper(path)
+        self.wallpaper = theme.Wallpaper(path, mode="image")
         self._apply_theme()
-        self._save_gui_cfg(bg_image=path)
+        self._save_gui_cfg(bg_mode="image", bg_image=path)
+
+    def set_default_background(self):
+        self.wallpaper = theme.Wallpaper(mode="generated")
+        self._apply_theme()
+        self._save_gui_cfg(bg_mode="generated", bg_image="")
 
     def _card(self, **pack):
         """Wrap one layout region into a rounded card placed on the window
@@ -185,8 +191,8 @@ class AgentLogGUI:
                        command=custom_image).pack(side="left", padx=4)
         ttk.Button(btns, text="自定义颜色…", command=custom).pack(side="left",
                                                                  padx=4)
-        ttk.Button(btns, text="恢复默认",
-                   command=lambda: (self.set_background(theme.CONTENT),
+        ttk.Button(btns, text="恢复默认壁纸",
+                   command=lambda: (self.set_default_background(),
                                     win.destroy())).pack(side="left", padx=4)
         ttk.Button(btns, text="取消", command=win.destroy).pack(side="left",
                                                                 padx=4)

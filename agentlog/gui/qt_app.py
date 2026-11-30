@@ -1,12 +1,11 @@
 """The Qt desktop: a local archive workspace with asynchronous operations."""
-import ctypes
 import os
 import sys
 from datetime import datetime
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, pyqtSignal, QSize, QRect
-from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont, QImage, QKeySequence, QPainter, QPixmap, QShortcut
+from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont, QImage, QKeySequence, QPainter, QPalette, QPixmap, QShortcut
 from PyQt6.QtCore import QUrl
 from PyQt6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog,
@@ -14,7 +13,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider,
     QSpinBox, QSplitter, QStackedWidget, QSystemTrayIcon, QTableWidgetItem,
-    QVBoxLayout, QWidget,
+    QVBoxLayout, QWidget, QStatusBar, QGridLayout,
 )
 
 import agentlog as core
@@ -22,6 +21,8 @@ from agentlog import config
 from .desktop_data import filter_exports, list_exports, load_settings, read_preview, save_settings
 from .desktop_widgets import AgentDelegate, NumberItem, Table, TitleDelegate, icon, label, panel, stylesheet
 from .sessions import collect_sessions
+from .appearance import PRESETS, contrast, make_tokens, normalize_settings, number, rgba, valid_color
+from .window_chrome import TitleBar, create_resize_handles, position_resize_handles
 
 GUI_CFG = os.path.join(core.HERE, "agentlog_gui.json")
 
@@ -45,6 +46,7 @@ def button(text, symbol=None, callback=None, primary=False, ghost=False):
     widget.setCursor(Qt.CursorShape.PointingHandCursor)
     widget.setObjectName("Primary" if primary else "Ghost" if ghost else "")
     if symbol:
+        widget.setProperty("iconName", symbol)
         widget.setIcon(icon(symbol, "#292132" if primary else "#b8afc6", 17))
         widget.setIconSize(QSize(17, 17))
     if callback:
@@ -78,14 +80,29 @@ class Backdrop(QWidget):
         self.settings = dict(settings)
         self.pixmap = QPixmap()
         self.error = ""
+        self.sample = None
+        self._render_key = None
         self.apply(settings)
 
     def apply(self, settings):
         self.settings = dict(settings)
+        path = settings.get("bg_image")
+        mode = settings.get("bg_mode", "image" if path else "generated")
+        blur = number(settings.get("bg_blur"), 0, 0, 24)
+        try:
+            stamp = os.stat(path).st_mtime_ns if path and mode == "image" else None
+        except (OSError, TypeError):
+            stamp = None
+        key = mode, path, stamp, blur
+        if key == self._render_key:
+            self.tokens = make_tokens(settings, self.sample)
+            self.update()
+            return
+        self._render_key = key
         self.pixmap = QPixmap()
         self.error = ""
-        path = settings.get("bg_image")
-        if settings.get("bg_mode", "image" if path else "generated") == "image" and path:
+        self.sample = None
+        if mode == "image" and path:
             try:
                 # Pillow is optional; Qt can display the image without blur too.
                 from PIL import Image, ImageFilter, ImageOps
@@ -93,21 +110,30 @@ class Backdrop(QWidget):
                 with Image.open(path) as source:
                     source = ImageOps.exif_transpose(source).convert("RGBA")
                     source.thumbnail((1800, 1400))
-                    blur = max(0, min(32, float(settings.get("bg_blur", 18))))
+                    matte = Image.new("RGBA", source.size, "#b4b4b4")
+                    self.sample = "#%02x%02x%02x" % Image.alpha_composite(matte, source).convert("RGB").resize((1, 1)).getpixel((0, 0))
                     source = source.filter(ImageFilter.GaussianBlur(blur))
                     self.pixmap = QPixmap.fromImage(ImageQt(source))
             except ImportError:
                 self.pixmap.load(path)
-            except (OSError, ValueError) as exc:
+                if not self.pixmap.isNull():
+                    image = self.pixmap.toImage().scaled(16, 16)
+                    colors = [image.pixelColor(x, y) for y in range(16) for x in range(16)]
+                    self.sample = "#%02x%02x%02x" % tuple(round(sum(getattr(color, channel)() for color in colors) / 256)
+                                                           for channel in ("red", "green", "blue"))
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
                 self.error = str(exc)
             if self.pixmap.isNull():
                 self.error = self.error or "图片不存在或无法读取"
+        self.tokens = make_tokens(settings, self.sample)
         self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        color = QColor(self.settings.get("bg_color", "#151417"))
-        painter.fillRect(self.rect(), color if color.isValid() else QColor("#151417"))
+        color = QColor(self.settings.get("bg_color", "#24252b"))
+        if not self.pixmap.isNull():
+            color = QColor(self.tokens["surface"])
+        painter.fillRect(self.rect(), color if color.isValid() else QColor("#24252b"))
         if not self.pixmap.isNull():
             contain = self.settings.get("bg_fit") == "contain"
             mode = Qt.AspectRatioMode.KeepAspectRatio if contain else Qt.AspectRatioMode.KeepAspectRatioByExpanding
@@ -116,8 +142,10 @@ class Backdrop(QWidget):
                           size.width(), size.height())
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             painter.drawPixmap(rect, self.pixmap)
-            dim = max(0, min(.9, float(self.settings.get("bg_dim", .60))))
-            painter.fillRect(self.rect(), QColor(17, 15, 21, round((.32 + dim * .64) * 255)))
+        if self.tokens["veil"] > 0:
+            overlay = QColor(self.tokens["surface"])
+            overlay.setAlpha(round(self.tokens["veil"] * 255))
+            painter.fillRect(self.rect(), overlay)
         painter.end()
 
 
@@ -125,74 +153,171 @@ class AppearanceDialog(QDialog):
     def __init__(self, settings, parent):
         super().__init__(parent)
         self.setWindowTitle("外观与背景")
-        self.setMinimumWidth(580)
-        self.settings = dict(settings)
-        layout = vertical(self, (26, 24, 26, 24), 16)
-        layout.addWidget(label("布置你的工作空间", "SectionTitle"))
-        layout.addWidget(label("柔化背景，保留阅读的专注感。更改仅在应用后保存。", "Muted"))
+        self.settings = normalize_settings(settings)
+        self.setMinimumWidth(640)
+        outer = vertical(self, spacing=0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        layout = vertical(body, (26, 24, 26, 18), 12)
+        layout.addWidget(label("让图片与内容自然共存", "SectionTitle"))
+        layout.addWidget(label("背景贯穿整窗，文字和面板随明暗模式一起变化。", "Muted"))
         self.preview = Backdrop(self.settings)
-        self.preview.setMinimumHeight(180)
-        preview_layout = vertical(self.preview, (24, 24, 24, 24), 12)
-        preview_layout.addWidget(label("对话资料库", "SectionTitle"))
+        self.preview.setMinimumHeight(150)
+        preview_layout = vertical(self.preview, (18, 16, 18, 16), 10)
+        preview_layout.addWidget(label("agentlog  ·  工作空间", "SectionTitle"))
         sample = panel()
-        sample_layout = vertical(sample, (16, 12, 16, 12), 8)
+        sample_layout = vertical(sample, (14, 12, 14, 12), 7)
         sample_layout.addWidget(label("项目讨论与实现记录"))
         sample_layout.addWidget(label("claude  ·  Markdown  ·  32 条消息", "Muted"))
         preview_layout.addWidget(sample)
         layout.addWidget(self.preview)
         choices = horizontal()
-        choices.addWidget(button("选择图片", "folder", self.pick_image))
-        choices.addWidget(button("纯色背景", callback=self.pick_color))
+        choices.addWidget(button("选择背景图片", "folder", self.pick_image))
+        choices.addWidget(button("自定义颜色", callback=self.pick_color))
         choices.addWidget(button("恢复默认", callback=self.reset, ghost=True))
         choices.addStretch()
         layout.addLayout(choices)
         self.file_label = label("", "Muted", True)
         layout.addWidget(self.file_label)
+        layout.addWidget(label("常用纯色", "SectionLabel"))
+        grid = QGridLayout()
+        grid.setSpacing(8)
+        self.swatches = []
+        for i, (name, color) in enumerate(PRESETS):
+            swatch = self.color_button(name, color)
+            self.swatches.append(swatch)
+            grid.addWidget(swatch, i // 4, i % 4)
+        layout.addLayout(grid)
+        self.favorites_box = QWidget()
+        self.favorites_layout = vertical(self.favorites_box, spacing=6)
+        layout.addWidget(self.favorites_box)
+        self.render_favorites()
         form = QFormLayout()
-        form.setVerticalSpacing(18)
+        form.setVerticalSpacing(13)
+        self.scheme = QComboBox()
+        self.scheme.addItem("自动 · 跟随图片 / 纯色背景", "auto")
+        self.scheme.addItem("浅色 · 深色文字", "light")
+        self.scheme.addItem("深色 · 浅色文字", "dark")
+        form.addRow("明暗模式", self.scheme)
         self.dim = QSlider(Qt.Orientation.Horizontal)
-        self.dim.setRange(0, 90)
+        self.dim.setRange(0, 80)
         self.blur = QSlider(Qt.Orientation.Horizontal)
-        self.blur.setRange(0, 32)
+        self.blur.setRange(0, 24)
         self.opacity = QSlider(Qt.Orientation.Horizontal)
-        self.opacity.setRange(72, 100)
+        self.opacity.setRange(8, 100)
+        for title, slider, suffix in (("背景遮罩", self.dim, "%"), ("图片模糊", self.blur, " px"),
+                                       ("面板浓度", self.opacity, "%")):
+            row = QWidget()
+            line = horizontal(row)
+            line.addWidget(slider, 1)
+            value_label = label("", "Muted")
+            value_label.setMinimumWidth(48)
+            value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            slider.valueChanged.connect(lambda value, target=value_label, unit=suffix: target.setText(str(value) + unit))
+            line.addWidget(value_label)
+            value_label.setText(str(slider.value()) + suffix)
+            form.addRow(title, row)
         self.fit = QComboBox()
         self.fit.addItems(["填满窗口", "完整显示"])
-        form.addRow("背景遮罩", self.dim)
-        form.addRow("背景柔化", self.blur)
-        form.addRow("面板浓度", self.opacity)
         form.addRow("图片适配", self.fit)
         layout.addLayout(form)
+        self.scheme_note = label("", "Muted", True)
+        layout.addWidget(self.scheme_note)
+        layout.addWidget(label("低模糊保留图片细节；画面复杂时，可适当提高面板浓度。\n自定义颜色会加入收藏，点击应用后随设置保存。", "Muted", True))
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
+        actions = horizontal()
+        actions.setContentsMargins(26, 14, 26, 18)
+        actions.addStretch()
+        actions.addWidget(button("取消", callback=self.reject, ghost=True))
+        actions.addWidget(button("应用外观", callback=self.accept, primary=True))
+        outer.addLayout(actions)
         self.debounce = QTimer(self)
         self.debounce.setSingleShot(True)
-        self.debounce.setInterval(100)
+        self.debounce.setInterval(90)
         self.debounce.timeout.connect(self.repaint_preview)
         for slider in (self.dim, self.blur, self.opacity):
             slider.valueChanged.connect(lambda: self.debounce.start())
         self.fit.currentIndexChanged.connect(lambda: self.debounce.start())
-        actions = horizontal()
-        actions.addStretch()
-        actions.addWidget(button("取消", callback=self.reject, ghost=True))
-        actions.addWidget(button("应用外观", callback=self.accept, primary=True))
-        layout.addLayout(actions)
+        self.scheme.currentIndexChanged.connect(lambda: self.debounce.start())
         self.load_controls()
+        available = QApplication.primaryScreen().availableGeometry()
+        self.resize(680, min(820, available.height() - 65))
+
+    def color_button(self, name, color, favorite=False):
+        swatch = button(name, callback=lambda: self.pick_preset(color))
+        swatch.setObjectName("Swatch")
+        swatch.setProperty("swatchColor", color)
+        swatch.setCheckable(True)
+        foreground = make_tokens({"bg_color": color})["text"]
+        swatch.setStyleSheet(f"QPushButton {{background: {color}; color: {foreground}; border: 1px solid rgba(128,128,128,90);}} "
+                            "QPushButton:checked {border: 2px solid #9c7ccf;} QPushButton:hover {border: 2px solid #9c7ccf;}")
+        swatch.setToolTip(color + (" · 右键移除收藏" if favorite else ""))
+        if favorite:
+            swatch.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            def menu(point):
+                popup = QMenu(swatch)
+                popup.addAction("移除这个收藏色", lambda: self.remove_favorite(color))
+                popup.exec(swatch.mapToGlobal(point))
+            swatch.customContextMenuRequested.connect(menu)
+        return swatch
+
+    def render_favorites(self):
+        while self.favorites_layout.count():
+            item = self.favorites_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        favorites = self.settings.get("favorite_colors", [])
+        self.favorites_box.setVisible(bool(favorites))
+        if not favorites:
+            return
+        self.favorites_layout.addWidget(label("我的收藏色 · 右键移除", "SectionLabel"))
+        holder = QWidget()
+        grid = QGridLayout(holder)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(7)
+        for i, color in enumerate(favorites):
+            grid.addWidget(self.color_button(color, color, True), i // 4, i % 4)
+        self.favorites_layout.addWidget(holder)
+
+    def remove_favorite(self, color):
+        self.settings["favorite_colors"] = [item for item in self.settings["favorite_colors"] if item != color]
+        self.render_favorites()
+
+    def pick_preset(self, color):
+        self.settings.update(bg_color=color, bg_mode="solid", bg_image="")
+        self.repaint_preview()
 
     def load_controls(self):
-        self.dim.setValue(round(float(self.settings.get("bg_dim", .6)) * 100))
-        self.blur.setValue(round(float(self.settings.get("bg_blur", 18))))
-        self.opacity.setValue(round(float(self.settings.get("panel_opacity", .94)) * 100))
+        self.dim.setValue(round(self.settings["bg_dim"] * 100))
+        self.blur.setValue(round(self.settings["bg_blur"]))
+        self.opacity.setValue(round(self.settings["panel_opacity"] * 100))
         self.fit.setCurrentIndex(1 if self.settings.get("bg_fit") == "contain" else 0)
+        self.scheme.setCurrentIndex(max(0, self.scheme.findData(self.settings.get("color_scheme", "auto"))))
         self.repaint_preview()
 
     def repaint_preview(self):
         self.settings.update(bg_dim=self.dim.value() / 100, bg_blur=self.blur.value(),
                              panel_opacity=self.opacity.value() / 100,
-                             bg_fit="contain" if self.fit.currentIndex() else "cover")
+                             bg_fit="contain" if self.fit.currentIndex() else "cover",
+                             color_scheme=self.scheme.currentData())
         self.preview.apply(self.settings)
-        self.preview.setStyleSheet(stylesheet(self.settings["panel_opacity"]))
+        tokens = self.preview.tokens
+        self.setProperty("appearanceTokens", tokens)
+        self.setStyleSheet(stylesheet(self.settings["panel_opacity"], tokens))
+        self.scheme_note.setText(("自动选择：" if self.settings["color_scheme"] == "auto" else "当前模式：")
+                                 + ("深色模式 · 浅色文字" if tokens["dark"] else "浅色模式 · 深色文字"))
+        for swatch in self.findChildren(QPushButton):
+            color = swatch.property("swatchColor")
+            if color:
+                swatch.setChecked(self.settings.get("bg_mode") == "solid" and color == self.settings.get("bg_color"))
+            symbol = swatch.property("iconName")
+            if symbol:
+                swatch.setIcon(icon(symbol, tokens["icon"], 17))
         path = self.settings.get("bg_image")
         self.file_label.setText(("无法读取图片，请重新选择。" if self.preview.error else Path(path).name)
-                               if self.settings.get("bg_mode") == "image" and path else "中性深色背景")
+                               if self.settings.get("bg_mode") == "image" and path else "纯色背景 · 可直接选择下方预设")
 
     def pick_image(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择背景图片", "", "图片 (*.png *.jpg *.jpeg *.webp *.bmp)")
@@ -207,14 +332,17 @@ class AppearanceDialog(QDialog):
             self.repaint_preview()
 
     def pick_color(self):
-        color = QColorDialog.getColor(QColor(self.settings.get("bg_color", "#151417")), self)
+        color = QColorDialog.getColor(QColor(self.settings.get("bg_color", "#24252b")), self)
         if color.isValid():
-            self.settings.update(bg_color=color.name(), bg_mode="solid", bg_image="")
-            self.repaint_preview()
+            value = color.name()
+            favorites = self.settings.get("favorite_colors", [])
+            self.settings["favorite_colors"] = list(dict.fromkeys([value] + favorites))[:12]
+            self.render_favorites()
+            self.pick_preset(value)
 
     def reset(self):
-        self.settings.update(bg_mode="generated", bg_image="", bg_color="#151417",
-                             bg_dim=.6, bg_blur=18, panel_opacity=.94, bg_fit="cover")
+        self.settings.update(bg_mode="solid", bg_image="", bg_color="#24252b", color_scheme="auto",
+                             bg_dim=.12, bg_blur=0, panel_opacity=.28, bg_fit="cover")
         self.load_controls()
 
     def accept(self):
@@ -222,13 +350,18 @@ class AppearanceDialog(QDialog):
         self.repaint_preview()
         super().accept()
 
+    def reject(self):
+        self.debounce.stop()
+        super().reject()
+
 
 class DesktopWindow(QMainWindow):
     def __init__(self, output_root=None, settings_path=None, autoload=True):
         super().__init__()
         self.output_root = str(output_root or core.OUTPUT_ROOT)
         self.settings_path = str(settings_path or GUI_CFG)
-        self.settings = load_settings(self.settings_path)
+        self.settings = normalize_settings(load_settings(self.settings_path))
+        self.tokens = make_tokens(self.settings)
         self.files, self.sessions = [], []
         self._count_cache = {}
         self.jobs = {}
@@ -237,13 +370,16 @@ class DesktopWindow(QMainWindow):
         self.current_page = 0
         self._quitting = False
         self.setWindowTitle("agentlog - 对话记录守护")
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
         self.resize(1380, 880)
         self.setMinimumSize(1080, 700)
         if os.path.isfile(core.ICON_PATH):
             from PyQt6.QtGui import QIcon
             self.setWindowIcon(QIcon(core.ICON_PATH))
-        self.setStyleSheet(stylesheet(self.settings.get("panel_opacity", .94)))
+        self.setStyleSheet(stylesheet(self.settings["panel_opacity"], self.tokens))
         self.build()
+        self.resize_handles = create_resize_handles(self)
+        self.apply_appearance(self.settings)
         self.create_tray()
         self.search_timer = QTimer(self)
         self.search_timer.setSingleShot(True)
@@ -261,14 +397,22 @@ class DesktopWindow(QMainWindow):
             self.status_timer.start()
 
     def build(self):
-        root = QWidget()
+        root = Backdrop(self.settings)
+        self.backdrop = root
         self.setCentralWidget(root)
-        layout = horizontal(root, 0)
+        outer = vertical(root)
+        self.title_bar = TitleBar(self)
+        outer.addWidget(self.title_bar)
+        body = QWidget()
+        outer.addWidget(body, 1)
+        layout = horizontal(body, 0)
         sidebar = panel("Sidebar")
         sidebar.setFixedWidth(208)
         side = vertical(sidebar, (18, 28, 18, 20), 8)
         brand = horizontal(spacing=12)
         logo = label("")
+        logo.setProperty("iconName", "library")
+        logo.setProperty("iconSize", 30)
         logo.setPixmap(icon("library", "#d0bcfa", 30).pixmap(30, 30))
         brand.addWidget(logo)
         brand.addWidget(label("agentlog", "Brand"))
@@ -310,9 +454,9 @@ class DesktopWindow(QMainWindow):
         side.addSpacing(8)
         side.addWidget(label("  AGENTLOG  /  LOCAL FIRST", "SectionLabel"))
         layout.addWidget(sidebar)
-        self.backdrop = Backdrop(self.settings)
-        layout.addWidget(self.backdrop, 1)
-        main = vertical(self.backdrop, (30, 25, 30, 18), 18)
+        self.workspace = QWidget()
+        layout.addWidget(self.workspace, 1)
+        main = vertical(self.workspace, (30, 22, 30, 16), 16)
         self.breadcrumb = label("工作空间   /   对话资料库", "Muted")
         main.addWidget(self.breadcrumb)
         heading = horizontal(spacing=10)
@@ -338,6 +482,8 @@ class DesktopWindow(QMainWindow):
             row.addWidget(label(title, "Muted"))
             row.addStretch()
             symbol_label = label("")
+            symbol_label.setProperty("iconName", symbol)
+            symbol_label.setProperty("iconSize", 18)
             symbol_label.setPixmap(icon(symbol, "#8e829f", 18).pixmap(18, 18))
             row.addWidget(symbol_label)
             box.addLayout(row)
@@ -357,9 +503,54 @@ class DesktopWindow(QMainWindow):
         self.progress.setFixedHeight(3)
         self.progress.hide()
         main.addWidget(self.progress)
+        self._status_bar = QStatusBar(root)
+        outer.addWidget(self._status_bar)
         self.statusBar().setSizeGripEnabled(True)
         self.statusBar().showMessage("就绪，所有归档均保存在本地。")
         self.statusBar().addPermanentWidget(label("Ctrl+F 搜索    ·    F5 刷新", "Muted"))
+
+    def statusBar(self):
+        return self._status_bar if hasattr(self, "_status_bar") else super().statusBar()
+
+    def apply_appearance(self, settings):
+        self.settings = normalize_settings(settings)
+        self.backdrop.apply(self.settings)
+        self.tokens = self.backdrop.tokens
+        self.setProperty("appearanceTokens", self.tokens)
+        palette = self.palette()
+        for role in (QPalette.ColorRole.WindowText, QPalette.ColorRole.Text, QPalette.ColorRole.ButtonText):
+            palette.setColor(role, QColor(self.tokens["text"]))
+        palette.setColor(QPalette.ColorRole.Base, Qt.GlobalColor.transparent)
+        palette.setColor(QPalette.ColorRole.Window, QColor(self.tokens["surface"]))
+        palette.setColor(QPalette.ColorRole.Highlight, QColor(self.tokens["selection"]))
+        palette.setColor(QPalette.ColorRole.HighlightedText, QColor(self.tokens["text"]))
+        self.setPalette(palette)
+        self.setStyleSheet(stylesheet(self.settings["panel_opacity"], self.tokens))
+        self.refresh_icons()
+        if hasattr(self, "_running"):
+            self.service_title.setStyleSheet("color: " + self.tokens["positive" if self._running else "muted"] + ";")
+        self.file_table.viewport().update()
+        self.session_table.viewport().update()
+        self.update()
+
+    def refresh_icons(self):
+        for widget in self.findChildren(QPushButton):
+            symbol = widget.property("iconName")
+            if symbol:
+                foreground = self.tokens["on_accent"] if widget.objectName() == "Primary" else self.tokens["icon"]
+                widget.setIcon(icon(symbol, foreground, widget.iconSize().width()))
+        for widget in self.findChildren(QLabel):
+            symbol = widget.property("iconName")
+            if symbol:
+                size = widget.property("iconSize") or 18
+                widget.setPixmap(icon(symbol, self.tokens["accent"], size).pixmap(size, size))
+        if hasattr(self, "search_icon"):
+            self.search_icon.setIcon(icon("search", self.tokens["icon"]))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "resize_handles"):
+            position_resize_handles(self, self.resize_handles)
 
     def build_library(self):
         page = QWidget()
@@ -376,7 +567,7 @@ class DesktopWindow(QMainWindow):
         self.search = QLineEdit()
         self.search.setPlaceholderText("搜索文件名、项目或 Agent…")
         self.search.setClearButtonEnabled(True)
-        self.search.addAction(icon("search"), QLineEdit.ActionPosition.LeadingPosition)
+        self.search_icon = self.search.addAction(icon("search"), QLineEdit.ActionPosition.LeadingPosition)
         self.search.setAccessibleName("搜索归档或会话")
         filters.addWidget(self.search, 1)
         self.agent_filter = QComboBox()
@@ -496,7 +687,7 @@ class DesktopWindow(QMainWindow):
         head.addStretch()
         head.addWidget(button("自定义外观", "settings", self.appearance))
         box.addLayout(head)
-        box.addWidget(label("中性深色界面 · 柔化壁纸 · 统一的阅读面板", "Muted"))
+        box.addWidget(label("整窗背景 · 通透面板 · 自动 / 浅色 / 深色模式 · 常用纯色与收藏", "Muted", True))
         layout.addWidget(appearance)
         service = panel()
         box = vertical(service, (24, 22, 24, 22), 14)
@@ -937,8 +1128,7 @@ class DesktopWindow(QMainWindow):
         dialog = AppearanceDialog(self.settings, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             if self.persist(**dialog.settings):
-                self.backdrop.apply(self.settings)
-                self.setStyleSheet(stylesheet(self.settings.get("panel_opacity", .94)))
+                self.apply_appearance(self.settings)
 
     @staticmethod
     def autostart_enabled():
@@ -974,7 +1164,7 @@ class DesktopWindow(QMainWindow):
     def status_loaded(self, result):
         pid, running, proxy = result
         self.service_title.setText("●  守护运行中" if running else "○  守护已停止")
-        self.service_title.setStyleSheet("color: #adc9b6;" if running else "color: #a69baa;")
+        self.service_title.setStyleSheet("color: " + self.tokens["positive" if running else "muted"] + ";")
         self.service_note.setText("代理连接正常 · 自动归档" if proxy else "代理未连接" if running else "启动后自动记录对话")
         self.service_description.setText(f"进程 {pid} · {'代理连接正常' if proxy else '代理未连接，请检查服务'}" if running else "服务已停止，手动扫描仍可使用。")
         self.start_button.setEnabled(not running)
@@ -1056,11 +1246,4 @@ def run_desktop():
     screen = app.primaryScreen().availableGeometry()
     window.resize(min(1380, screen.width() - 80), min(880, screen.height() - 70))
     window.show()
-    if sys.platform == "win32":
-        try:
-            dark = ctypes.c_int(1)
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(int(window.winId()), 20,
-                                                      ctypes.byref(dark), ctypes.sizeof(dark))
-        except (OSError, AttributeError):
-            pass
     return app.exec()

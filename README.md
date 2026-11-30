@@ -141,35 +141,45 @@ python agentlog.py once -f txt md -t
 
 ## GUI
 
-Prefer a window over the command line? There is a tiny, zero-dependency UI
-(`agentlog_gui.py`, built only on `tkinter` + `ctypes` — nothing to `pip install`):
+Install the optional Qt desktop to use the full interface with the existing
+launcher and shortcuts:
 
 ```bash
+python -m pip install -r requirements-gui.txt
 python agentlog_gui.py
 ```
 
-The UI uses a midnight / teal theme with rounded control and library panels.
-**"外观设置"** opens a preview with 6 color presets, a custom color picker,
-a custom wallpaper, and a reset to the built-in gradient. Wallpaper settings
-include cover / contain fitting, dimming, and panel color strength. Panels
-take their tint from the image while keeping opaque dark surfaces for readable
-text (Tk widgets do not support true background transparency). Pillow is
-optional and required for images; without it, solid colors still work. Changes
-are saved to `agentlog_gui.json` only after Apply; missing or damaged images
-show a fallback and a message.
+The Qt desktop has sidebar navigation, an archive table, and a detail / text
+preview pane. Without Qt, the standard-library interface remains available;
+`python agentlog_gui.py --classic` explicitly selects that interface.
 
-Search filters as you type. `Ctrl+F` focuses the active tab's search and `F5`
-refreshes files, sessions, and service status. Session parsing runs in the
-background and is cached until refresh; file filtering does not reparse
-transcripts. Both lists have horizontal scrollbars, and file refresh keeps
-the current selection when possible.
+**Preferences → Appearance** offers a live preview before applying:
+
+- One continuous wallpaper behind the sidebar, integrated title bar, content,
+  and status bar; translucent surfaces take their tint from the wallpaper.
+- Independent blur, overlay, panel opacity, and cover / contain controls.
+  The default keeps image details rather than heavily blurring them.
+- Automatic, light, and dark schemes. Text, controls, icons, and panels switch
+  together based on image or solid-color brightness.
+- Eight persistent solid-color presets, plus up to 12 custom favorite colors.
+  Custom colors are added to favorites; right-click a favorite to remove it.
+- Missing images fall back to a readable solid background with a message.
+
+Appearance, scheme, and favorites are saved to `agentlog_gui.json` only after
+Apply. Cancel leaves the current appearance intact. Legacy heavy blur and opaque
+panels migrate to lighter defaults once; subsequently saved choices are preserved.
+The integrated title bar supports native dragging, maximize / restore, and edge
+resizing.
+
+Search filters as you type. `Ctrl+F` focuses search; `F5` refreshes the current
+view. Session parsing and scans run in the background.
 
 ### Features
 
 - **Status display** (running / stopped and pid), plus **Start / Stop /
   Restart / Scan now** buttons;
 - **Auto-start toggle** (maps to the `.lnk` in the Startup folder);
-- **Dual-tab interface**: File list + Session list;
+- **Navigation**: Archive library, Sessions, Preferences (tabs in the classic UI);
 
 ### File List Tab
 

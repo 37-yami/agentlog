@@ -1,6 +1,7 @@
 # Generated exports (one .txt per conversation window)
 agent_logs/
 capture/
+exports/
 
 # Runtime files
 *.log

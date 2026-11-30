@@ -178,62 +178,6 @@ resizing.
 Search filters as you type. `Ctrl+F` focuses search; `F5` refreshes the current
 view. Session parsing and scans run in the background.
 
-### Features
-
-- **Status display** (running / stopped and pid), plus **Start / Stop /
-  Restart / Scan now** buttons;
-- **Auto-start toggle** (maps to the `.lnk` in the Startup folder);
-- **Navigation**: Archive library, Sessions, Preferences (tabs in the classic UI);
-
-### File List Tab
-
-- **Format selection**: checkboxes for `txt`, `md`, `json` (can select multiple);
-- **Thinking toggle**: checkbox to include thinking content;
-- **Exported file list**: grouped by agent / project, supports multiple formats;
-- **File update time**: shows last modification time for each file;
-- **Column sorting**: click column headers to sort by path, agent, filename, or update time;
-- **Filters**:
-  - Agent filter: filter by agent name;
-  - Format filter: filter by file format (txt/md/json);
-  - Thinking filter: filter by presence of thinking content;
-  - Search: search by filename or agent name;
-- **Selection operations**:
-  - Select all checkbox: select all files in current filter;
-  - Deselect all button: clear selection;
-  - Delete selected button: delete selected files (with confirmation);
-
-### Session List Tab
-
-- **All agents support**: opencode (SQLite) + codebuddy/pi/claude (JSONL);
-- **Session info**: Agent, project path, Session ID, start time, last update, message count;
-- **Auto-filter**: hides empty sessions with 0 messages;
-- **Agent filter**: filter by agent name;
-- **Search**: search by project path, Session ID, or agent name;
-- **Column sorting**: click column headers to sort by any column;
-- **Double-click**: opens the exported file for that session;
-
-### GUI layout
-
-```
-[Status: Running] [Start] [Stop] [Restart] [Scan Now]    [Auto-start]
-
-[File List] [Session List]
-┌──────────────────────────────────────────────────────────────────────┐
-│ Output: ☑ txt  ☑ md  ☐ json    Include thinking ☐    [Refresh]     │
-│ Agent: [All ▼]  Format: [All ▼]  Thinking: [All ▼]  Search: [__] [Search] │
-├──────────────────────────────────────────────────────────────────────┤
-│ Path (Project)     │ Agent    │ File                 │ Updated ↓     │
-├──────────────────────────────────────────────────────────────────────┤
-│ ...                                                                 │
-├──────────────────────────────────────────────────────────────────────┤
-│ ☑ Select All  [Deselect All]  [Delete Selected]  Selected 3/12     │
-│                                              [Open Export Folder]   │
-└──────────────────────────────────────────────────────────────────────┘
-                                [Minimize to Tray]                   [Quit]
-```
-
-Click column headers to sort. Click again to toggle ascending/descending order.
-
 ### Single instance GUI
 
 The GUI ensures only one instance runs at a time. If an instance is already

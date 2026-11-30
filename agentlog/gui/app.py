@@ -1260,12 +1260,17 @@ def main():
                                           "Local\\agentlog.gui.single.instance")
             if mutex and ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
                 kernel32.CloseHandle(mutex)
-                # Try to find and activate existing window
+                # Try to find and activate the existing window (the title
+                # depends on the interface language, try both)
                 user32 = ctypes.WinDLL("user32", use_last_error=True)
-                hwnd = user32.FindWindowW(None, "agentlog - 对话记录守护")
-                if hwnd:
-                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                    user32.SetForegroundWindow(hwnd)
+                for title in ("agentlog - 对话记录守护",
+                              "agentlog - Conversation Guard",
+                              "agentlog"):
+                    hwnd = user32.FindWindowW(None, title)
+                    if hwnd:
+                        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                        user32.SetForegroundWindow(hwnd)
+                        break
                 sys.exit(0)
             # Keep handle alive for process lifetime
             globals()['_gui_mutex_handle'] = mutex

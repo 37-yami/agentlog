@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from .i18n import tr
+
 
 @dataclass(frozen=True)
 class ExportFile:
@@ -81,12 +83,17 @@ def list_exports(root, cache=None):
     return sorted(result, key=lambda item: item.modified, reverse=True)
 
 
-def filter_exports(items, query="", agent="全部 Agent", extension="全部格式", thinking="全部内容"):
+def filter_exports(items, query="", agent=None, extension=None, thinking=None):
+    """Filter with language-aware 'all' sentinels: the combobox values are
+    translated, so the comparisons run through tr() as well."""
+    agent = agent if agent is not None else tr("全部 Agent")
+    extension = extension if extension is not None else tr("全部格式")
+    thinking = thinking if thinking is not None else tr("全部内容")
     query = query.strip().casefold()
     return [item for item in items
-            if (agent == "全部 Agent" or item.agent == agent)
-            and (extension == "全部格式" or item.extension == extension.lower())
-            and (thinking == "全部内容" or item.thinking == (thinking == "含思考内容"))
+            if (agent == tr("全部 Agent") or item.agent == agent)
+            and (extension == tr("全部格式") or item.extension == extension.lower())
+            and (thinking == tr("全部内容") or item.thinking == (thinking == tr("含思考内容")))
             and (not query or query in (item.name + " " + item.agent).casefold())]
 
 
@@ -95,9 +102,10 @@ def read_preview(path, limit=12000):
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
             text = handle.read(limit + 1)
-        return text[:limit] + ("\n\n… 其余内容请打开文件查看" if len(text) > limit else "")
+        return text[:limit] + (tr("\n\n… 其余内容请打开文件查看")
+                               if len(text) > limit else "")
     except OSError as exc:
-        return f"暂时无法读取文件：{exc}"
+        return f"{tr('暂时无法读取文件：')}{exc}"
 
 
 def load_settings(path):

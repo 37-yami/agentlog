@@ -153,6 +153,10 @@ The Qt desktop has sidebar navigation, an archive table, and a detail / text
 preview pane. Without Qt, the standard-library interface remains available;
 `python agentlog_gui.py --classic` explicitly selects that interface.
 
+Interface texts are **bilingual (Chinese / English)**: switch under
+"Preferences → Interface language" and restart the UI; the default follows
+the system language.
+
 **Preferences → Appearance** offers a live preview before applying:
 
 - One continuous wallpaper behind the sidebar, integrated title bar, content,

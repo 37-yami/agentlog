@@ -1,5 +1,6 @@
 """Wallpaper-integrated window controls, with native move and resize behavior."""
 from PyQt6.QtCore import Qt, QSize
+from .i18n import tr
 from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QWidget
 
 from .desktop_widgets import icon
@@ -19,15 +20,15 @@ class TitleBar(QFrame):
         self.symbol.setProperty("iconSize", 16)
         self.symbol.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         layout.addWidget(self.symbol)
-        self.caption = QLabel("agentlog  ·  对话归档")
+        self.caption = QLabel(tr('agentlog  ·  对话归档'))
         self.caption.setObjectName("Muted")
         self.caption.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         layout.addWidget(self.caption)
         layout.addStretch()
         self.controls = []
-        for name, tooltip, callback in (("minimize", "最小化", window.showMinimized),
-                                         ("maximize", "最大化 / 还原", self.toggle_maximized),
-                                         ("close", "关闭到托盘", window.close)):
+        for name, tooltip, callback in (("minimize", tr('最小化'), window.showMinimized),
+                                         ("maximize", tr('最大化 / 还原'), self.toggle_maximized),
+                                         ("close", tr('关闭到托盘'), window.close)):
             control = QPushButton()
             control.setObjectName("WindowClose" if name == "close" else "WindowControl")
             control.setProperty("iconName", name)

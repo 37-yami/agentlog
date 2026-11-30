@@ -2,6 +2,7 @@
 from PyQt6.QtCore import QByteArray, QRect, QSize, Qt
 from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PyQt6.QtSvg import QSvgRenderer
+from .i18n import tr
 from PyQt6.QtWidgets import (
     QApplication, QFrame, QLabel, QStyle, QStyledItemDelegate,
     QStyleOptionViewItem, QTableWidget, QTableWidgetItem,
@@ -124,7 +125,7 @@ class TitleDelegate(QStyledItemDelegate):
         options.text = ""
         options.icon = QIcon()
         QApplication.style().drawControl(QStyle.ControlElement.CE_ItemViewItem, options, painter)
-        title = index.data(Qt.ItemDataRole.DisplayRole) or "未命名会话"
+        title = index.data(Qt.ItemDataRole.DisplayRole) or tr('未命名会话')
         subtitle = index.data(Qt.ItemDataRole.UserRole + 1) or ""
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)

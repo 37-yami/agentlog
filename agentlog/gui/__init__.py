@@ -1,1 +1,1 @@
-"""agentlog GUI package (tkinter + optional ctypes tray icon)."""
+"""agentlog desktop (Qt when installed, with a standard-library Tk fallback)."""

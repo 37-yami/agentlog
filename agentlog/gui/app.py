@@ -1289,6 +1289,14 @@ def main():
         except OSError:
             pass
 
+    # Prefer the product desktop when its optional toolkit is available.
+    # The standard-library UI remains usable on minimal Python installs.
+    if "--classic" not in sys.argv:
+        import importlib.util
+        if importlib.util.find_spec("PyQt6") is not None:
+            from .qt_app import run_desktop
+            return run_desktop()
+
     root = tk.Tk()
     app = AgentLogGUI(root)
     root.mainloop()

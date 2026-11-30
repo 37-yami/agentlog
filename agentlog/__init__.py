@@ -5,7 +5,7 @@ and a local routing proxy, and renders clean exports per project and
 conversation group into the repo's agent_logs/ directory.
 """
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 # Convenience re-exports so `import agentlog as core` keeps working for the
 # GUI, user scripts and the thin top-level entry shims.

@@ -148,14 +148,21 @@ Prefer a window over the command line? There is a tiny, zero-dependency UI
 python agentlog_gui.py
 ```
 
-The UI uses a dark theme (dark widgets + selectable background). The
-**"背景"** button in the top bar offers 6 preset solid colors, a custom
-color picker (overly bright picks are dimmed automatically), **a custom
-image** (fullscreen; cards become darkened-wallpaper glass - the texture
-shows through the card surfaces, the original image through the rounded
-corners and gaps, and every panel color is derived from the image; needs
-Pillow) and a reset; the choice persists to a local `agentlog_gui.json`.
-The three layout regions float as rounded cards.
+The UI uses a midnight / teal theme with rounded control and library panels.
+**"外观设置"** opens a preview with 6 color presets, a custom color picker,
+a custom wallpaper, and a reset to the built-in gradient. Wallpaper settings
+include cover / contain fitting, dimming, and panel color strength. Panels
+take their tint from the image while keeping opaque dark surfaces for readable
+text (Tk widgets do not support true background transparency). Pillow is
+optional and required for images; without it, solid colors still work. Changes
+are saved to `agentlog_gui.json` only after Apply; missing or damaged images
+show a fallback and a message.
+
+Search filters as you type. `Ctrl+F` focuses the active tab's search and `F5`
+refreshes files, sessions, and service status. Session parsing runs in the
+background and is cached until refresh; file filtering does not reparse
+transcripts. Both lists have horizontal scrollbars, and file refresh keeps
+the current selection when possible.
 
 ### Features
 

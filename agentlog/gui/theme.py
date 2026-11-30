@@ -1,20 +1,15 @@
-"""Dark theme helpers for the agentlog GUI.
-
-Keeps the original layout untouched - this only restyles widgets (dark ttk
-theme) and provides the user-selectable background color (presets + custom,
-persisted by the GUI itself).
-"""
+"""Coordinated dark surfaces and cached wallpaper rendering for the GUI."""
 import tkinter as tk
 from tkinter import ttk
 
 # Palette (fixed dark widget colors; the window background is user-selectable)
-CONTENT = "#191b26"   # default window background
-CARD = "#20222e"      # bars / panels
-CARD_IN = "#262938"   # tree fields, entries
-ACCENT = "#7c6ff0"    # emphasis / selection
-TEXT = "#e8eaf2"      # primary text
-SUB = "#8b90a6"       # secondary text
-DANGER = "#ff7043"    # warnings / destructive
+CONTENT = "#101820"
+CARD = "#1a252f"
+CARD_IN = "#202e39"
+ACCENT = "#5dd6bb"
+TEXT = "#edf3f6"
+SUB = "#a0b1bf"
+DANGER = "#ed8c96"
 FONT = ("Microsoft YaHei", 10)
 
 # Preset background colors (dark-coordinated)
@@ -22,7 +17,7 @@ PRESET_COLORS = ["#12131b", "#0e1626", "#191226", "#0f1a17",
                  "#1d1712", "#141a24"]
 
 try:
-    from PIL import (Image, ImageDraw, ImageEnhance, ImageFilter, ImageTk)
+    from PIL import (Image, ImageDraw, ImageFilter, ImageOps, ImageTk)
     HAS_PIL = True
 except ImportError:  # pragma: no cover
     HAS_PIL = False
@@ -31,9 +26,7 @@ except ImportError:  # pragma: no cover
 class Wallpaper:
     """Window background. Three modes:
 
-    - "generated" (default): a light abstract wallpaper drawn at runtime
-      (soft diagonal gradient + large pastel curved bands + glossy circles,
-      MCHOSE-style) - no user file needed;
+    - "generated" (default): a midnight / teal gradient drawn at runtime;
     - "image": a user-selected picture, cover-cropped;
     - "solid": plain color (falls back to this without Pillow).
     """
@@ -47,62 +40,28 @@ class Wallpaper:
         self._photo = None      # current PhotoImage (keep referenced)
         self._photo_img = None  # PIL copy of the window-size image
         self._size = None
-        self._glass = {}        # (key, w, h) -> PhotoImage
-
-    # ---- generated light wallpaper (MCHOSE-like) -----------------------
-    _GEN_SEED = 20261124
+        self._glass = {}        # region / size / appearance -> PhotoImage
+        self.error = None
 
     def _generate(self, w, h):
-        """Light abstract wallpaper: soft gradient + pastel curved bands +
-        glossy circles. Drawn at quarter scale, blurred, upscaled."""
-        import random
-        sw, sh = max(160, w // 4), max(100, h // 4)
-        rnd = random.Random(self._GEN_SEED)
-        img = Image.new("RGB", (sw, sh))
-        top, bottom = (238, 240, 246), (222, 226, 236)
-        px = img.load()
-        for y in range(sh):
-            for x in range(sw):
-                t = (x + y) / (sw + sh)
-                px[x, y] = tuple(int(a + (b - a) * t)
-                                 for a, b in zip(top, bottom))
-        # large pastel curved bands (wide ellipses, heavy blur)
-        band = Image.new("RGB", (sw, sh), (0, 0, 0))
-        d = ImageDraw.Draw(band)
-        pastels = [(201, 212, 234),  # pale blue
-                   (216, 207, 232),  # pale violet
-                   (232, 210, 218),  # pale rose
-                   (204, 228, 226)]  # pale teal
-        for color in pastels:
-            cx, cy = rnd.randint(-sw // 3, sw), rnd.randint(-sh // 3, sh)
-            rx = rnd.randint(sw // 3, sw * 2 // 3)
-            ry = rnd.randint(sh // 4, sh // 2)
-            rot = rnd.randint(0, 90)
-            layer = Image.new("RGB", (sw, sh), (0, 0, 0))
-            ImageDraw.Draw(layer).ellipse(
-                [cx - rx, cy - ry, cx + rx, cy + ry], fill=color)
-            layer = layer.rotate(rot, center=(sw / 2, sh / 2))
-            band = Image.blend(band, layer, 0.5)
-        band = band.filter(ImageFilter.GaussianBlur(sw // 12))
-        img = Image.blend(img, band, 0.55)
-        # glossy circles: brighter core fading out
-        gloss = Image.new("L", (sw, sh), 0)
-        gd = ImageDraw.Draw(gloss)
-        for _ in range(3):
-            cx, cy = rnd.randint(0, sw), rnd.randint(0, sh)
-            r = rnd.randint(sh // 8, sh // 3)
-            for i in range(r, 0, -2):
-                gd.ellipse([cx - i, cy - i, cx + i, cy + i],
-                           outline=255 - int(200 * i / r))
-        gloss = gloss.filter(ImageFilter.GaussianBlur(3))
-        white = Image.new("RGB", (sw, sh), (255, 255, 255))
-        img = Image.composite(white, img, gloss.point(lambda v: v // 3))
-        return img.resize((w, h), Image.LANCZOS)
+        """A restrained teal / midnight gradient, without external assets."""
+        sw, sh = 320, 200
+        img = Image.new("RGB", (sw, sh), CONTENT)
+        glow = Image.new("RGB", (sw, sh), CONTENT)
+        draw = ImageDraw.Draw(glow)
+        draw.ellipse((40, -160, 410, 190), fill="#20585b")
+        draw.ellipse((-100, 70, 170, 320), fill="#243658")
+        glow = glow.filter(ImageFilter.GaussianBlur(65))
+        return Image.blend(img, glow, .75).resize((w, h), Image.Resampling.LANCZOS)
 
     def _base(self):
         if self._img is None:
             if self.mode == "image" and self.path:
-                self._img = Image.open(self.path).convert("RGB")
+                with Image.open(self.path) as source:
+                    source = ImageOps.exif_transpose(source)
+                    rgba = source.convert("RGBA")
+                    matte = Image.new("RGBA", rgba.size, CONTENT)
+                    self._img = Image.alpha_composite(matte, rgba).convert("RGB")
             else:
                 self._img = self._generate(1600, 1000)
         return self._img
@@ -113,45 +72,60 @@ class Wallpaper:
         self._photo_img = None
         self._size = None
         self._glass.clear()
+        self.error = None
 
-    def photo(self, w, h, dim=0.0):
+    def render(self, w, h, dim=0.25, fit="cover"):
+        """Render independently of Tk, preserving aspect ratio and EXIF rotation.
+
+        Invalid images fall back to the built-in wallpaper and retain an error
+        for the caller to report. Letterboxing uses the theme background.
+        """
+        if not HAS_PIL or w < 4 or h < 4 or self.mode == "solid":
+            return None
+        try:
+            source = self._base()
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            self.error = str(exc)
+            self._img = self._generate(1600, 1000)
+            source = self._img
+        size = (w, h)
+        if fit == "contain":
+            contained = ImageOps.contain(source, size, Image.Resampling.LANCZOS)
+            img = Image.new("RGB", size, CONTENT)
+            img.paste(contained, ((w - contained.width) // 2,
+                                 (h - contained.height) // 2))
+        else:
+            img = ImageOps.fit(source, size, Image.Resampling.LANCZOS)
+        return Image.blend(img, Image.new("RGB", size, CONTENT),
+                           max(0.0, min(1.0, dim)))
+
+    def photo(self, w, h, dim=0.25, fit="cover"):
         """PhotoImage at window size (cover-crop), optionally blended
         toward the dark chrome color (`dim`, 0.0 = original). Also keeps
         the PIL copy for alignment. None if unavailable (solid mode /
         no Pillow)."""
         if not HAS_PIL or w < 4 or h < 4 or self.mode == "solid":
             return None
-        if self._size == (w, h, dim) and self._photo is not None:
+        if self._size == (w, h, dim, fit) and self._photo is not None:
             return self._photo
         try:
-            img = self._base()
-            iw, ih = img.size
-            scale = max(w / iw, h / ih)
-            img = img.resize((max(w, int(iw * scale + .5)),
-                              max(h, int(ih * scale + .5))),
-                             Image.LANCZOS)
-            x, y = (img.width - w) // 2, (img.height - h) // 2
-            img = img.crop((x, y, x + w, y + h))
-            if dim > 0:
-                overlay = Image.new("RGB", img.size, "#14161f")
-                img = Image.blend(img, overlay, dim)
+            img = self.render(w, h, dim, fit)
+            self._glass.clear()
             self._photo_img = img
             self._photo = ImageTk.PhotoImage(img)
-            self._size = (w, h, dim)
+            self._size = (w, h, dim, fit)
             return self._photo
         except OSError:
             return None
 
-    def fusion_colors(self):
-        """(card, card_in) surface colors derived from the image: average
-        color darkened, so panels blend with the wallpaper instead of
-        covering it with flat gray blocks. None when unavailable."""
-        if not HAS_PIL or not self.path:
+    def fusion_colors(self, opacity=0.88):
+        """Dark, opaque (card, input) colors tinted by the image average."""
+        if not HAS_PIL or self.mode != "image" or self.error or not self.path:
             return None
         try:
             avg = self._base().resize((1, 1), Image.LANCZOS).getpixel((0, 0))
             base = "#%02x%02x%02x" % avg
-            return shade(base, 0.38), shade(base, 0.30)
+            return blend(base, CARD, opacity), blend(base, CARD_IN, opacity)
         except OSError:
             return None
 
@@ -169,11 +143,11 @@ class Wallpaper:
             return None
         if x < 0 or y < 0 or x + w > win_img.width or y + h > win_img.height:
             return None
-        ck = (key, w, h)
+        ck = (key, x, y, w, h, radius, brightness)
         if ck in self._glass:
             return self._glass[ck]
         img = win_img.crop((x, y, x + w, y + h))
-        img = ImageEnhance.Brightness(img).enhance(brightness)
+        img = Image.blend(img, Image.new("RGB", (w, h), CARD), 1 - brightness)
         mask = Image.new("L", (w, h), 0)
         ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1],
                                                radius=radius, fill=255)
@@ -185,11 +159,7 @@ class Wallpaper:
 
 
 class Card(tk.Canvas):
-    """Rounded-card container in the Invoiceeee style: the bottom layer is
-    the SHARED window wallpaper image, negatively offset so the card shows
-    exactly the wallpaper behind it (visible through the rounded corners);
-    above it an opaque rounded rectangle; widgets live in `card.inner`.
-    """
+    """Rounded surface with wallpaper-aligned corners; content is in inner."""
 
     RADIUS = 14
 
@@ -223,7 +193,8 @@ class Card(tk.Canvas):
 
     def _sync_size(self, _e=None):
         need = self.inner.winfo_reqheight() + self.radius + 10
-        self.config(height=need)
+        if int(float(self.cget("height"))) != need:
+            self.config(height=need)
 
     def refresh_wallpaper(self, photo):
         """Called by the window after the wallpaper was repainted: share the
@@ -274,6 +245,16 @@ class Card(tk.Canvas):
         # stack: shared wallpaper (bottom) < rounded body < content
         self.tag_lower(self._bg_item)
         self.tag_raise(self._win)
+        self._sync_offset()
+
+
+def blend(first, second, amount):
+    """Blend two RGB colors; amount is the contribution of the second."""
+    amount = max(0.0, min(1.0, amount))
+    a = [int(first[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(second[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(round(x + (y - x) * amount)
+                                   for x, y in zip(a, b))
 
 
 def shade(hex_color, factor):
@@ -306,7 +287,8 @@ def apply_dark_theme(root, background=None, surface=None):
         card_in = shade(card_in, 0.6)
     style = ttk.Style(root)
     try:
-        style.theme_use("clam")
+        if style.theme_use() != "clam":
+            style.theme_use("clam")
     except tk.TclError:
         pass
     root.configure(bg=background)
@@ -315,40 +297,51 @@ def apply_dark_theme(root, background=None, surface=None):
     style.configure("TFrame", background=card_c)
     style.configure("TLabel", background=card_c, foreground=TEXT)
     style.configure("Sub.TLabel", background=card_c, foreground=SUB)
+    style.configure("Title.TLabel", background=card_c, foreground=TEXT,
+                    font=("Microsoft YaHei", 13, "bold"))
     # Notebook (tabs)
     style.configure("TNotebook", background=background, borderwidth=0,
-                    tabmargins=(8, 6, 8, 0))
+                    tabmargins=(0, 0, 0, 8))
     style.configure("TNotebook.Tab", background=card_in, foreground=SUB,
-                    padding=(16, 7), borderwidth=0)
+                    padding=(18, 9), borderwidth=0)
     style.map("TNotebook.Tab",
               background=[("selected", card_c), ("active", card_in)],
-              foreground=[("selected", TEXT), ("active", TEXT)],
+              foreground=[("selected", ACCENT), ("active", TEXT)],
               expand=[("selected", (0, 0, 0, 1))])
     style.configure("TButton", background=card_c, foreground=TEXT,
-                    borderwidth=0, focusthickness=0, padding=(12, 5))
+                    borderwidth=0, focusthickness=1, focuscolor=ACCENT, padding=(14, 7))
     style.map("TButton",
-              background=[("pressed", ACCENT), ("active", card_in)],
+              background=[("pressed", card_in), ("active", card_in)],
               foreground=[("disabled", SUB)])
-    style.configure("Danger.TButton", background=DANGER, foreground="#ffffff")
+    style.configure("Accent.TButton", background=ACCENT, foreground=CONTENT,
+                    font=("Microsoft YaHei", 10, "bold"))
+    style.map("Accent.TButton", background=[("disabled", card_in),
+              ("pressed", "#42b79e"), ("active", "#81e5cf")],
+              foreground=[("disabled", SUB), ("!disabled", CONTENT)])
+    style.configure("Danger.TButton", background=card_c, foreground=DANGER)
     style.map("Danger.TButton",
-              background=[("pressed", "#ff8a63"), ("active", "#ff8a63")])
+              background=[("pressed", "#50323d"), ("active", "#3c2c36")])
     # Treeview (default style name so every tree picks it up unchanged)
     style.configure("Treeview", background=card_in, foreground=TEXT,
-                    fieldbackground=card_in, rowheight=28, borderwidth=0,
+                    fieldbackground=card_in, rowheight=34, borderwidth=0,
                     font=FONT)
     style.configure("Treeview.Heading", background=card_c,
                     foreground=SUB, font=("Microsoft YaHei", 10, "bold"),
-                    relief="flat", borderwidth=0, padding=(8, 5))
+                    relief="flat", borderwidth=0, padding=(10, 9))
     style.map("Treeview", background=[("selected", ACCENT)],
-              foreground=[("selected", "#ffffff")])
+              foreground=[("selected", CONTENT)])
     style.map("Treeview.Heading", background=[("active", card_in)])
     style.configure("Vertical.TScrollbar", background=card_c,
                     troughcolor=background, borderwidth=0, arrowsize=12)
+    style.configure("Horizontal.TScrollbar", background=card_c,
+                    troughcolor=background, borderwidth=0, arrowsize=12)
+    style.configure("Horizontal.TScale", background=card_c,
+                    troughcolor=card_in, borderwidth=0)
     # Entry / Combobox / Spinbox / Checkbutton (default style names)
     style.configure("TEntry", fieldbackground=card_in, foreground=TEXT,
                     insertcolor=TEXT, borderwidth=0, padding=5)
     style.configure("TCombobox", fieldbackground=card_in,
-                    foreground=TEXT, background=CARD, arrowcolor=SUB,
+                    foreground=TEXT, background=card_c, arrowcolor=SUB,
                     borderwidth=0, padding=5)
     style.map("TCombobox",
               fieldbackground=[("readonly", card_in)],

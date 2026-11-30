@@ -14,6 +14,7 @@ import sys
 import json
 import ctypes
 import threading
+import queue
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
@@ -35,8 +36,8 @@ class AgentLogGUI:
     def __init__(self, root):
         self.root = root
         root.title("agentlog - 对话记录守护")
-        root.geometry("880x560")
-        root.minsize(720, 420)
+        root.geometry("1120x760")
+        root.minsize(940, 640)
 
         self.tray_teardown = None
         if os.path.exists(ICON_PATH):
@@ -47,6 +48,19 @@ class AgentLogGUI:
         # dark theme; background is user-selectable and persisted
         cfg = self._load_gui_cfg()
         self.bg_color = cfg.get("bg_color") or theme.CONTENT
+        try:
+            rgb = root.winfo_rgb(self.bg_color)
+            self.bg_color = "#%02x%02x%02x" % tuple(channel // 257 for channel in rgb)
+        except (tk.TclError, TypeError):
+            self.bg_color = theme.CONTENT
+        self.bg_dim = self._number(cfg.get("bg_dim"), .28, 0, .85)
+        self.panel_opacity = self._number(cfg.get("panel_opacity"), .88, .72, 1)
+        self.bg_fit = cfg.get("bg_fit", "cover")
+        self._surface = (theme.CARD, theme.CARD_IN)
+        self._session_cache = None
+        self._session_loading = False
+        self._session_job = None
+        self._search_jobs = {}
         bg_mode = cfg.get("bg_mode") or (
             "image" if cfg.get("bg_image") else "generated")
         self.wallpaper = theme.Wallpaper(path=cfg.get("bg_image") or None,
@@ -70,12 +84,22 @@ class AgentLogGUI:
 
         # minimize-to-tray instead of quitting
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.bind("<Control-f>", self._focus_search)
+        root.bind("<F5>", lambda e: self.refresh_all())
+
+    @staticmethod
+    def _number(value, default, low, high):
+        try:
+            return max(low, min(high, float(value)))
+        except (TypeError, ValueError):
+            return default
 
     # ---- background color ----
     def _load_gui_cfg(self):
         try:
             with open(GUI_CFG, encoding="utf-8") as fh:
-                return json.load(fh)
+                value = json.load(fh)
+                return value if isinstance(value, dict) else {}
         except (OSError, ValueError):
             return {}
 
@@ -83,10 +107,12 @@ class AgentLogGUI:
         cfg = self._load_gui_cfg()
         cfg.update(kv)
         try:
-            with open(GUI_CFG, "w", encoding="utf-8") as fh:
+            with open(GUI_CFG + ".tmp", "w", encoding="utf-8") as fh:
                 json.dump(cfg, fh, ensure_ascii=False, indent=2)
+            os.replace(GUI_CFG + ".tmp", GUI_CFG)
         except OSError:
-            pass
+            if hasattr(self, "hint"):
+                self.hint.set("外观已应用，但设置未能保存，请检查目录写入权限。")
 
     def _apply_theme(self):
         self.bg_color = theme.apply_dark_theme(self.root, self.bg_color)
@@ -98,23 +124,41 @@ class AgentLogGUI:
             return
         if self._wp_job:
             self.root.after_cancel(self._wp_job)
-        self._wp_job = self.root.after(250, self._repaint_wallpaper)
+        self._wp_job = self.root.after(120, self._repaint_wallpaper)
 
     def _repaint_wallpaper(self):
+        if self._wp_job:
+            self.root.after_cancel(self._wp_job)
         self._wp_job = None
-        dim = 0.30 if self.wallpaper.mode == "image" else 0.12
         photo = self.wallpaper.photo(self.root.winfo_width(),
-                                     self.root.winfo_height(), dim=dim)
+                                     self.root.winfo_height(), dim=self.bg_dim,
+                                     fit=self.bg_fit)
         if photo is not None:
             self._wp_label.configure(image=photo, bg=self.bg_color)
             self._wp_label.image = photo
         else:
             self._wp_label.configure(image="", bg=self.bg_color)
-        theme.apply_dark_theme(self.root, self.bg_color)
+            self._wp_label.image = None
+        surface = self.wallpaper.fusion_colors(self.panel_opacity)
+        self._surface = surface or (theme.blend(self.bg_color, theme.CARD, self.panel_opacity),
+                                    theme.blend(self.bg_color, theme.CARD_IN, self.panel_opacity))
+        theme.apply_dark_theme(self.root, self.bg_color, self._surface)
         for card in getattr(self, "_cards", []):
             card.refresh_wallpaper(photo if photo is not None else None)
-            card.set_colors(bg=self.bg_color, surface=theme.CARD)
-            card.redraw()
+            self._recolor_frames(card.inner)
+            card.set_colors(bg=self.bg_color, surface=self._surface[0])
+        if hasattr(self, "hero"):
+            self.hero.itemconfigure(self._hero_bg, image=photo or "")
+            self.hero.coords(self._hero_bg, 0, -self.hero.winfo_y())
+            self.hero.configure(bg=self.bg_color)
+        if self.wallpaper.error and hasattr(self, "hint"):
+            self.hint.set("背景图片无法读取，已显示默认背景。请在「外观」中重新选择图片。")
+
+    def _recolor_frames(self, widget):
+        if isinstance(widget, tk.Frame):
+            widget.configure(bg=self._surface[0])
+        for child in widget.winfo_children():
+            self._recolor_frames(child)
 
     def set_background(self, color):
         self.bg_color = color
@@ -123,9 +167,16 @@ class AgentLogGUI:
         self._save_gui_cfg(bg_color=color, bg_mode="solid", bg_image="")
 
     def set_background_image(self, path):
-        self.wallpaper = theme.Wallpaper(path, mode="image")
+        candidate = theme.Wallpaper(path, mode="image")
+        candidate.render(320, 180)
+        if candidate.error:
+            messagebox.showerror("无法使用这张图片", "图片不存在、已损坏或格式不受支持。\n请选择其他图片。",
+                                 parent=self.root)
+            return False
+        self.wallpaper = candidate
         self._apply_theme()
         self._save_gui_cfg(bg_mode="image", bg_image=path)
+        return True
 
     def set_default_background(self):
         self.wallpaper = theme.Wallpaper(mode="generated")
@@ -144,18 +195,55 @@ class AgentLogGUI:
         return card
 
     def pick_background(self):
-        """Small popup: preset swatches + custom color + default."""
+        """Preview appearance locally; save only when Apply is pressed."""
         win = tk.Toplevel(self.root)
-        win.title("背景颜色")
+        win.title("外观设置")
         win.configure(bg=theme.CARD)
         win.transient(self.root)
         win.resizable(False, False)
-        frm = tk.Frame(win, bg=theme.CARD, padx=14, pady=14)
+        frm = ttk.Frame(win, padding=24)
         frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="让工作空间更像你", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(frm, text="先预览，再应用。背景和文字保持清晰。",
+                  style="Sub.TLabel").pack(anchor="w", pady=(4, 16))
+        candidate = {"wallpaper": theme.Wallpaper(self.wallpaper.path, self.wallpaper.mode),
+                     "color": self.bg_color}
+        preview = tk.Canvas(frm, width=460, height=210, highlightthickness=0)
+        preview.pack(fill="x", pady=(0, 14))
+        dim = tk.DoubleVar(value=self.bg_dim)
+        opacity = tk.DoubleVar(value=self.panel_opacity)
+        fit = tk.StringVar(value="填满窗口" if self.bg_fit == "cover" else "完整显示")
+        note = tk.StringVar(value="图片居中等比显示；列表使用深色面板保证阅读对比。")
 
-        tk.Label(frm, text="选择背景颜色", bg=theme.CARD, fg=theme.TEXT,
-                 font=theme.FONT).pack(anchor="w", pady=(0, 8))
-        row = tk.Frame(frm, bg=theme.CARD)
+        def render(*_):
+            wp = candidate["wallpaper"]
+            if theme.luminance(candidate["color"]) > .55:
+                candidate["color"] = theme.shade(candidate["color"], .5)
+            preview.delete("all")
+            preview.configure(bg=candidate["color"])
+            photo = wp.photo(460, 210, dim.get(),
+                             "cover" if fit.get() == "填满窗口" else "contain")
+            preview.image = photo
+            if photo:
+                preview.create_image(0, 0, anchor="nw", image=photo)
+            colors = wp.fusion_colors(opacity.get()) or (
+                theme.blend(candidate["color"], theme.CARD, opacity.get()),
+                theme.blend(candidate["color"], theme.CARD_IN, opacity.get()))
+            preview.create_text(22, 24, text="agentlog / 工作空间", fill=theme.TEXT,
+                                anchor="w", font=("Microsoft YaHei", 13, "bold"))
+            preview.create_rectangle(20, 55, 440, 190, fill=colors[0], outline="")
+            preview.create_text(36, 78, text="对话归档      文件列表 · 会话列表",
+                                fill=theme.TEXT, anchor="w", font=theme.FONT)
+            for y, text in ((113, "claude        project-notes.md"),
+                            (147, "opencode   workspace-session.md")):
+                preview.create_rectangle(32, y - 14, 428, y + 14,
+                                         fill=colors[1], outline="")
+                preview.create_text(42, y, text=text, fill=theme.SUB,
+                                    anchor="w", font=theme.FONT)
+            if wp.error:
+                note.set("原背景无法读取，请重新选择；当前显示默认背景。")
+
+        row = ttk.Frame(frm)
         row.pack(anchor="w")
         for color in theme.PRESET_COLORS:
             chip = tk.Canvas(row, width=34, height=24, bg=theme.CARD,
@@ -163,10 +251,12 @@ class AgentLogGUI:
                              highlightbackground=theme.SUB, cursor="hand2")
             chip.create_rectangle(3, 3, 31, 21, fill=color, outline="")
             chip.pack(side="left", padx=5)
-            chip.bind("<Button-1>",
-                      lambda e, c=color: (self.set_background(c), win.destroy()))
-        btns = tk.Frame(frm, bg=theme.CARD)
-        btns.pack(anchor="w", pady=(12, 0))
+            def choose_color(e=None, c=color):
+                candidate.update(wallpaper=theme.Wallpaper(mode="solid"), color=c)
+                render()
+            chip.bind("<Button-1>", choose_color)
+        btns = ttk.Frame(frm)
+        btns.pack(anchor="w", pady=(12, 16))
 
         def custom():
             from tkinter import colorchooser
@@ -174,8 +264,8 @@ class AgentLogGUI:
                                       initialcolor=self.bg_color,
                                       title="选择背景颜色")
             if r and r[1]:
-                self.set_background(r[1])
-                win.destroy()
+                candidate.update(wallpaper=theme.Wallpaper(mode="solid"), color=r[1])
+                render()
 
         def custom_image():
             path = filedialog.askopenfilename(
@@ -183,19 +273,60 @@ class AgentLogGUI:
                 filetypes=[("图片", "*.jpg *.jpeg *.png *.bmp *.webp"),
                            ("所有文件", "*.*")])
             if path:
-                self.set_background_image(path)
-                win.destroy()
+                wp = theme.Wallpaper(path, "image")
+                wp.render(460, 210)
+                if wp.error:
+                    messagebox.showerror("图片无法读取", "请选择有效的图片文件。", parent=win)
+                    return
+                candidate["wallpaper"] = wp
+                note.set(os.path.basename(path))
+                render()
 
         if theme.HAS_PIL:
             ttk.Button(btns, text="自定义图片…",
                        command=custom_image).pack(side="left", padx=4)
         ttk.Button(btns, text="自定义颜色…", command=custom).pack(side="left",
                                                                  padx=4)
-        ttk.Button(btns, text="恢复默认壁纸",
-                   command=lambda: (self.set_default_background(),
-                                    win.destroy())).pack(side="left", padx=4)
-        ttk.Button(btns, text="取消", command=win.destroy).pack(side="left",
-                                                                padx=4)
+        def reset():
+            candidate.update(wallpaper=theme.Wallpaper(mode="generated"), color=theme.CONTENT)
+            dim.set(.28)
+            opacity.set(.88)
+            fit.set("填满窗口")
+            render()
+        ttk.Button(btns, text="默认背景", command=reset).pack(side="left", padx=4)
+        settings = ttk.Frame(frm)
+        settings.pack(fill="x")
+        settings.columnconfigure(1, weight=1)
+        for i, (label, variable, low, high) in enumerate((
+                ("背景遮罩", dim, 0, .85), ("面板浓度", opacity, .72, 1))):
+            ttk.Label(settings, text=label).grid(row=i, column=0, sticky="w", padx=(0, 16), pady=8)
+            ttk.Scale(settings, from_=low, to=high, variable=variable,
+                      command=render).grid(row=i, column=1, sticky="ew")
+        ttk.Label(settings, text="图片适配").grid(row=2, column=0, sticky="w", pady=8)
+        combo = ttk.Combobox(settings, textvariable=fit, values=("填满窗口", "完整显示"),
+                             state="readonly", width=16)
+        combo.grid(row=2, column=1, sticky="w")
+        combo.bind("<<ComboboxSelected>>", render)
+        ttk.Label(frm, textvariable=note, style="Sub.TLabel", wraplength=460).pack(
+            anchor="w", pady=(12, 16))
+        actions = ttk.Frame(frm)
+        actions.pack(fill="x")
+
+        def apply():
+            self.wallpaper = candidate["wallpaper"]
+            self.bg_color = candidate["color"]
+            self.bg_dim, self.panel_opacity = dim.get(), opacity.get()
+            self.bg_fit = "cover" if fit.get() == "填满窗口" else "contain"
+            self._apply_theme()
+            self._save_gui_cfg(bg_color=self.bg_color, bg_mode=self.wallpaper.mode,
+                               bg_image=self.wallpaper.path or "", bg_dim=self.bg_dim,
+                               panel_opacity=self.panel_opacity, bg_fit=self.bg_fit)
+            win.destroy()
+
+        ttk.Button(actions, text="应用外观", style="Accent.TButton", command=apply).pack(side="right")
+        ttk.Button(actions, text="取消", command=win.destroy).pack(side="right", padx=8)
+        win.bind("<Escape>", lambda e: win.destroy())
+        render()
         win.update_idletasks()
         win.geometry(f"+{self.root.winfo_rootx() + 160}"
                      f"+{self.root.winfo_rooty() + 160}")
@@ -203,215 +334,200 @@ class AgentLogGUI:
         self.root.wait_window(win)
 
     def _build_widgets(self):
-        # Top control bar (rounded card on the window background)
-        f = self._card(fill="x", padx=10, pady=(10, 0)).inner
+        self.hero = tk.Canvas(self.root, height=100, bg=self.bg_color,
+                              highlightthickness=0, bd=0)
+        self.hero.pack(fill="x")
+        self._hero_bg = self.hero.create_image(0, 0, anchor="nw")
+        self.hero.create_text(26, 33, text="agentlog", anchor="w", fill=theme.TEXT,
+                              font=("Segoe UI", 25, "bold"))
+        self.hero.create_text(28, 72, text="对话归档  /  留住每一次有价值的交流",
+                              anchor="w", fill=theme.SUB, font=theme.FONT)
+        self._hero_count = self.hero.create_text(900, 40, text="", anchor="e",
+                                                 fill=theme.ACCENT, font=theme.FONT)
+        self.hero.bind("<Configure>", lambda e: self.hero.coords(
+            self._hero_count, e.width - 28, 40))
 
-        self.status_var = tk.StringVar(value="状态: 检测中…")
-        ttk.Label(f, textvariable=self.status_var, font=("Segoe UI", 11, "bold")
-                  ).pack(side="left", padx=(0, 10))
-
-        ttk.Button(f, text="启动", command=self.do_start).pack(side="left", padx=3)
-        ttk.Button(f, text="停止", command=self.do_stop).pack(side="left", padx=3)
-        ttk.Button(f, text="重开", command=self.do_restart).pack(side="left", padx=3)
-        ttk.Button(f, text="立即扫描", command=self.do_scan).pack(side="left", padx=3)
-
+        top = self._card(fill="x", padx=24).inner
+        status = ttk.Frame(top)
+        status.pack(fill="x", pady=(2, 8))
+        self.status_var = tk.StringVar(value="正在检测守护状态…")
+        self.status_label = ttk.Label(status, textvariable=self.status_var,
+                                      font=("Microsoft YaHei", 10, "bold"))
+        self.status_label.pack(side="left")
+        ttk.Button(status, text="外观设置", command=self.pick_background).pack(side="right")
+        controls = ttk.Frame(top)
+        controls.pack(fill="x", pady=(0, 2))
+        self.start_button = ttk.Button(controls, text="启动守护", command=self.do_start)
+        self.stop_button = ttk.Button(controls, text="停止", command=self.do_stop)
+        self.restart_button = ttk.Button(controls, text="重启", command=self.do_restart)
+        for button in (self.start_button, self.stop_button, self.restart_button):
+            button.pack(side="left", padx=(0, 6))
+        self.scan_button = ttk.Button(controls, text="立即扫描", style="Accent.TButton",
+                                       command=self.do_scan)
+        self.scan_button.pack(side="left", padx=(12, 0))
         self.auto_var = tk.BooleanVar(value=self._autostart_on())
-        self.auto_chk = ttk.Checkbutton(f, text="开机自启",
-                                        variable=self.auto_var,
-                                        command=self.toggle_autostart)
+        self.auto_chk = ttk.Checkbutton(controls, text="开机自启", variable=self.auto_var,
+                                         command=self.toggle_autostart)
         self.auto_chk.pack(side="right")
-        ttk.Button(f, text="背景", command=self.pick_background).pack(
-            side="right", padx=(0, 8))
 
-        # exports tree with scrollbar (rounded card)
-        # NOTE packed BEFORE the bottom bar: with the bottom card packed
-        # after an expand widget its canvas window item can end up unmapped
-        # on some Tk builds; packing bottom early is visually identical.
-        bottom = self._card(side="bottom", fill="x",
-                            padx=10, pady=(8, 10)).inner
-        tree_frame = self._card(fill="both", expand=True,
-                                 padx=10, pady=(8, 0)).inner
-
-        # Notebook for switching between file view and session view
-        self.notebook = ttk.Notebook(tree_frame)
+        bottom = self._card(side="bottom", fill="x", padx=24, pady=(12, 20)).inner
+        body = self._card(fill="both", expand=True, padx=24, pady=(12, 0)).inner
+        title_row = ttk.Frame(body)
+        title_row.pack(fill="x", padx=10, pady=(6, 10))
+        ttk.Label(title_row, text="对话资料库", style="Title.TLabel").pack(side="left")
+        ttk.Label(title_row, text="双击打开文件  ·  F5 刷新  ·  Ctrl+F 搜索",
+                  style="Sub.TLabel").pack(side="right")
+        self.notebook = ttk.Notebook(body)
         self.notebook.pack(fill="both", expand=True)
-
-        # Tab 1: File list view
         file_tab = ttk.Frame(self.notebook)
-        self.notebook.add(file_tab, text="文件列表")
+        session_tab = ttk.Frame(self.notebook)
+        self.notebook.add(file_tab, text="  文件列表  ")
+        self.notebook.add(session_tab, text="  会话列表  ")
 
-        # File filter row 1: format checkboxes + thinking toggle
-        file_row1 = ttk.Frame(file_tab, padding=(10, 6, 10, 0))
-        file_row1.pack(fill="x")
-
-        ttk.Label(file_row1, text="输出格式:").pack(side="left", padx=(0, 4))
+        options = ttk.Frame(file_tab, padding=(10, 10))
+        options.pack(fill="x")
+        ttk.Label(options, text="扫描输出").pack(side="left", padx=(0, 10))
         self.fmt_txt_var = tk.BooleanVar(value=False)
         self.fmt_md_var = tk.BooleanVar(value=True)
         self.fmt_json_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(file_row1, text="txt", variable=self.fmt_txt_var,
-                        command=self._on_format_change).pack(side="left", padx=2)
-        ttk.Checkbutton(file_row1, text="md", variable=self.fmt_md_var,
-                        command=self._on_format_change).pack(side="left", padx=2)
-        ttk.Checkbutton(file_row1, text="json", variable=self.fmt_json_var,
-                        command=self._on_format_change).pack(side="left", padx=(2, 12))
-
+        for label, variable in (("TXT", self.fmt_txt_var), ("Markdown", self.fmt_md_var),
+                                ("JSON", self.fmt_json_var)):
+            ttk.Checkbutton(options, text=label, variable=variable,
+                            command=self._on_format_change).pack(side="left", padx=(0, 12))
         self.thinking_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(file_row1, text="包含思考内容",
-                        variable=self.thinking_var,
-                        command=self._on_thinking_change).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(options, text="包含思考内容", variable=self.thinking_var,
+                        command=self._on_thinking_change).pack(side="left", padx=8)
+        ttk.Button(options, text="刷新文件", command=self.refresh_exports).pack(side="right")
 
-        ttk.Button(file_row1, text="刷新", command=self.refresh_exports).pack(
-            side="left", padx=3)
-
-        # File filter row 2: filters + search
-        file_row2 = ttk.Frame(file_tab, padding=(10, 2, 10, 0))
-        file_row2.pack(fill="x")
-
-        # Agent filter
-        ttk.Label(file_row2, text="Agent:").pack(side="left", padx=(0, 4))
+        filters = ttk.Frame(file_tab, padding=(10, 0, 10, 10))
+        filters.pack(fill="x")
         self.filter_var = tk.StringVar(value="全部")
-        self.filter_menu = ttk.Combobox(file_row2, textvariable=self.filter_var,
-                                        values=["全部"], width=12,
-                                        state="readonly")
-        self.filter_menu.pack(side="left", padx=(0, 10))
-        self.filter_menu.bind("<<ComboboxSelected>>", self._on_filter_change)
-
-        # Format filter
-        ttk.Label(file_row2, text="格式:").pack(side="left", padx=(0, 4))
         self.ffilter_var = tk.StringVar(value="全部")
-        self.ffilter_menu = ttk.Combobox(file_row2, textvariable=self.ffilter_var,
-                                         values=["全部", "txt", "md", "json"],
-                                         width=8, state="readonly")
-        self.ffilter_menu.pack(side="left", padx=(0, 10))
-        self.ffilter_menu.bind("<<ComboboxSelected>>", self._on_filter_change)
-
-        # Thinking filter
-        ttk.Label(file_row2, text="思考:").pack(side="left", padx=(0, 4))
         self.tfilter_var = tk.StringVar(value="全部")
-        self.tfilter_menu = ttk.Combobox(file_row2, textvariable=self.tfilter_var,
-                                         values=["全部", "无思考", "有思考"],
-                                         width=8, state="readonly")
-        self.tfilter_menu.pack(side="left", padx=(0, 10))
-        self.tfilter_menu.bind("<<ComboboxSelected>>", self._on_filter_change)
-
-        # Search
-        ttk.Label(file_row2, text="搜索:").pack(side="left", padx=(0, 4))
-        self.search_var = tk.StringVar(value="")
-        self.search_entry = ttk.Entry(file_row2, textvariable=self.search_var, width=15)
-        self.search_entry.pack(side="left", padx=(0, 4))
+        menus = []
+        for label, variable, values, width in (
+                ("Agent", self.filter_var, ["全部"], 10),
+                ("格式", self.ffilter_var, ["全部", "txt", "md", "json"], 6),
+                ("思考", self.tfilter_var, ["全部", "无思考", "有思考"], 7)):
+            ttk.Label(filters, text=label).pack(side="left", padx=(0, 5))
+            menu = ttk.Combobox(filters, textvariable=variable, values=values,
+                                width=width, state="readonly")
+            menu.pack(side="left", padx=(0, 12))
+            menu.bind("<<ComboboxSelected>>", self._on_filter_change)
+            menus.append(menu)
+        self.filter_menu, self.ffilter_menu, self.tfilter_menu = menus
+        ttk.Label(filters, text="搜索").pack(side="left", padx=(0, 5))
+        self.search_var = tk.StringVar()
+        self.search_entry = ttk.Entry(filters, textvariable=self.search_var, width=12)
+        self.search_entry.pack(side="left", fill="x", expand=True)
         self.search_entry.bind("<Return>", lambda e: self.refresh_exports())
-        ttk.Button(file_row2, text="搜索", command=self.refresh_exports).pack(
-            side="left", padx=(0, 4))
-        ttk.Button(file_row2, text="清理小会话",
-                   command=self.do_prune).pack(side="left", padx=(0, 4))
+        self.search_var.trace_add("write", lambda *_: self._queue_search("files"))
+        ttk.Button(filters, text="清理小会话", command=self.do_prune).pack(side="right", padx=(10, 0))
 
-        # File tree
-        file_tree_frame = ttk.Frame(file_tab)
-        file_tree_frame.pack(fill="both", expand=True, padx=10, pady=(6, 0))
-
-        cols = ("agent", "file", "msgs", "mtime")
-        self.tree = ttk.Treeview(file_tree_frame, columns=cols, show="tree headings",
-                                 padding=10, selectmode="extended", height=12)
-        self.tree.heading("#0", text="路径 (项目)", command=lambda: self._sort_tree("#0"))
-        self.tree.heading("agent", text="agent", command=lambda: self._sort_tree("agent"))
-        self.tree.heading("file", text="文件", command=lambda: self._sort_tree("file"))
-        self.tree.heading("msgs", text="消息数", command=lambda: self._sort_tree("msgs"))
-        self.tree.heading("mtime", text="更新时间 ↓", command=lambda: self._sort_tree("mtime"))
-        self.tree.column("#0", width=230, minwidth=150, stretch=True)
-        self.tree.column("agent", width=70, minwidth=60, stretch=False)
-        self.tree.column("file", width=190, minwidth=100, stretch=True)
-        self.tree.column("msgs", width=60, minwidth=50, stretch=False)
-        self.tree.column("mtime", width=115, minwidth=100, stretch=False)
-
-        self._sort_col = "mtime"
-        self._sort_reverse = True  # descending by default (newest first)
-
-        scrollbar = ttk.Scrollbar(file_tree_frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scrollbar.set)
-
-        self.tree.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-
-        self.tree.bind("<Double-1>", self.open_selected)
-
-        # Tab 2: Session list view
-        session_tab = ttk.Frame(self.notebook)
-        self.notebook.add(session_tab, text="会话列表")
-
-        # Session filter row
-        sess_filter_frame = ttk.Frame(session_tab, padding=(10, 6, 10, 0))
-        sess_filter_frame.pack(fill="x")
-
-        ttk.Label(sess_filter_frame, text="Agent:").pack(side="left", padx=(0, 4))
-        self.sess_agent_var = tk.StringVar(value="全部")
-        self.sess_agent_menu = ttk.Combobox(sess_filter_frame, textvariable=self.sess_agent_var,
-                                           values=["全部"], width=10, state="readonly")
-        self.sess_agent_menu.pack(side="left", padx=(0, 10))
-        self.sess_agent_menu.bind("<<ComboboxSelected>>", self._on_sess_filter_change)
-
-        ttk.Label(sess_filter_frame, text="搜索:").pack(side="left", padx=(0, 4))
-        self.sess_search_var = tk.StringVar(value="")
-        self.sess_search_entry = ttk.Entry(sess_filter_frame, textvariable=self.sess_search_var, width=15)
-        self.sess_search_entry.pack(side="left", padx=(0, 4))
-        self.sess_search_entry.bind("<Return>", lambda e: self._refresh_sessions())
-        ttk.Button(sess_filter_frame, text="搜索", command=self._refresh_sessions).pack(
-            side="left", padx=(0, 4))
-
-        sess_cols = ("agent", "project", "title", "session_id", "start_time", "update_time", "msg_count")
-        self.session_tree = ttk.Treeview(session_tab, columns=sess_cols, show="headings",
-                                         padding=10, selectmode="browse", height=12)
-        self.session_tree.heading("agent", text="Agent", command=lambda: self._sort_session_tree("agent"))
-        self.session_tree.heading("project", text="项目路径", command=lambda: self._sort_session_tree("project"))
-        self.session_tree.heading("title", text="标题", command=lambda: self._sort_session_tree("title"))
-        self.session_tree.heading("session_id", text="Session ID", command=lambda: self._sort_session_tree("session_id"))
-        self.session_tree.heading("start_time", text="开始时间", command=lambda: self._sort_session_tree("start_time"))
-        self.session_tree.heading("update_time", text="最后更新 ↓", command=lambda: self._sort_session_tree("update_time"))
-        self.session_tree.heading("msg_count", text="消息数", command=lambda: self._sort_session_tree("msg_count"))
-        self.session_tree.column("agent", width=70, minwidth=60, stretch=False)
-        self.session_tree.column("project", width=180, minwidth=100, stretch=True)
-        self.session_tree.column("title", width=160, minwidth=80, stretch=True)
-        self.session_tree.column("session_id", width=90, minwidth=70, stretch=False)
-        self.session_tree.column("start_time", width=115, minwidth=100, stretch=False)
-        self.session_tree.column("update_time", width=115, minwidth=100, stretch=False)
-        self.session_tree.column("msg_count", width=60, minwidth=50, stretch=False)
-
-        self._sess_sort_col = "update_time"
-        self._sess_sort_reverse = True
-
-        sess_scrollbar = ttk.Scrollbar(session_tab, orient="vertical", command=self.session_tree.yview)
-        self.session_tree.configure(yscrollcommand=sess_scrollbar.set)
-
-        self.session_tree.pack(side="left", fill="both", expand=True)
-        sess_scrollbar.pack(side="right", fill="y")
-
-        self.session_tree.bind("<Double-1>", self._open_session_file)
-
-        # Selection buttons bar (inside file_tab)
-        sel_bar = ttk.Frame(file_tab, padding=(10, 2, 10, 0))
-        sel_bar.pack(fill="x")
+        selection = ttk.Frame(file_tab, padding=(10, 10))
+        selection.pack(side="bottom", fill="x")
         self.select_all_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(sel_bar, text="全选",
-                        variable=self.select_all_var,
-                        command=self._toggle_select_all).pack(side="left", padx=(0, 6))
-        ttk.Button(sel_bar, text="取消全选", command=self._deselect_all).pack(
-            side="left", padx=3)
-        ttk.Button(sel_bar, text="删除选中", style="Danger.TButton",
-                   command=self._delete_selected).pack(side="left", padx=3)
-        self.sel_count_var = tk.StringVar(value="")
-        ttk.Label(sel_bar, textvariable=self.sel_count_var, foreground=theme.SUB).pack(
-            side="left", padx=10)
-        ttk.Button(sel_bar, text="打开导出目录", command=self.open_dir).pack(
-            side="right", padx=3)
-        self.tree.bind("<<TreeviewSelect>>", self._on_select_change)
+        ttk.Checkbutton(selection, text="全选", variable=self.select_all_var,
+                        command=self._toggle_select_all).pack(side="left")
+        ttk.Button(selection, text="取消选择", command=self._deselect_all).pack(side="left", padx=8)
+        ttk.Button(selection, text="删除选中", style="Danger.TButton",
+                   command=self._delete_selected).pack(side="left")
+        self.sel_count_var = tk.StringVar()
+        ttk.Label(selection, textvariable=self.sel_count_var, style="Sub.TLabel").pack(side="left", padx=12)
+        ttk.Button(selection, text="打开导出目录", command=self.open_dir).pack(side="right")
 
-        # Bottom bar content (the bottom card itself was packed above)
-        ttk.Button(bottom, text="最小化到托盘", command=self.minimize).pack(
-            side="left", padx=6)
-        ttk.Button(bottom, text="退出", command=self.quit_app).pack(
-            side="right", padx=6)
-        self.hint = tk.StringVar(value="")
-        ttk.Label(bottom, textvariable=self.hint, foreground=theme.SUB).pack(
-            side="left", padx=10)
+        file_body = ttk.Frame(file_tab, padding=(10, 0))
+        file_body.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(file_body, columns=("agent", "file", "msgs", "mtime"),
+                                 displaycolumns=("agent", "msgs", "mtime"),
+                                 show="tree headings", selectmode="extended", height=8)
+        for col, label, width, minimum, stretch in (
+                ("#0", "对话文件", 440, 250, True), ("agent", "Agent", 100, 80, False),
+                ("file", "文件", 190, 100, True), ("msgs", "消息数", 75, 60, False),
+                ("mtime", "更新时间 ↓", 165, 145, False)):
+            self.tree.heading(col, text=label, command=lambda c=col: self._sort_tree(c))
+            self.tree.column(col, width=width, minwidth=minimum, stretch=stretch)
+        self._sort_col, self._sort_reverse = "mtime", True
+        self._tree_scrollbars(file_body, self.tree)
+        self.tree.bind("<Double-1>", self.open_selected)
+        self.tree.bind("<Return>", self.open_selected)
+        self.tree.bind("<<TreeviewSelect>>", self._on_select_change)
+        self.file_empty = ttk.Label(file_body, text="还没有导出文件，点击「立即扫描」开始归档。",
+                                     style="Sub.TLabel", justify="center")
+
+        sess_filters = ttk.Frame(session_tab, padding=10)
+        sess_filters.pack(fill="x")
+        ttk.Label(sess_filters, text="Agent").pack(side="left", padx=(0, 5))
+        self.sess_agent_var = tk.StringVar(value="全部")
+        self.sess_agent_menu = ttk.Combobox(sess_filters, textvariable=self.sess_agent_var,
+                                           values=["全部"], width=10, state="readonly")
+        self.sess_agent_menu.pack(side="left", padx=(0, 16))
+        self.sess_agent_menu.bind("<<ComboboxSelected>>", self._on_sess_filter_change)
+        ttk.Label(sess_filters, text="搜索").pack(side="left", padx=(0, 5))
+        self.sess_search_var = tk.StringVar()
+        self.sess_search_entry = ttk.Entry(sess_filters, textvariable=self.sess_search_var, width=22)
+        self.sess_search_entry.pack(side="left", fill="x", expand=True)
+        self.sess_search_entry.bind("<Return>", lambda e: self._refresh_sessions())
+        self.sess_search_var.trace_add("write", lambda *_: self._queue_search("sessions"))
+        ttk.Button(sess_filters, text="刷新会话", command=lambda: self._refresh_sessions(force=True)).pack(
+            side="right", padx=(10, 0))
+        session_body = ttk.Frame(session_tab, padding=(10, 0, 10, 10))
+        session_body.pack(fill="both", expand=True)
+        cols = ("agent", "project", "title", "session_id", "start_time", "update_time", "msg_count")
+        self.session_tree = ttk.Treeview(session_body, columns=cols, show="headings", height=8)
+        for col, label, width in zip(cols,
+                ("Agent", "项目路径", "标题", "Session ID", "开始时间", "最后更新 ↓", "消息数"),
+                (85, 180, 220, 100, 160, 160, 75)):
+            self.session_tree.heading(col, text=label, command=lambda c=col: self._sort_session_tree(c))
+            self.session_tree.column(col, width=width, minwidth=width, stretch=col in ("project", "title"))
+        self._sess_sort_col, self._sess_sort_reverse = "update_time", True
+        self._tree_scrollbars(session_body, self.session_tree)
+        self.session_tree.bind("<Double-1>", self._open_session_file)
+        self.session_tree.bind("<Return>", self._open_session_file)
+        self.session_empty = ttk.Label(session_body, text="暂无匹配的会话，试试其他 Agent 或搜索词。",
+                                        style="Sub.TLabel", justify="center")
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+
+        ttk.Button(bottom, text="最小化到托盘", command=self.minimize).pack(side="left")
+        ttk.Button(bottom, text="退出", command=self.quit_app).pack(side="right")
+        self.hint = tk.StringVar(value="就绪，归档保存在本地。")
+        ttk.Label(bottom, textvariable=self.hint, style="Sub.TLabel", wraplength=590).pack(
+            side="left", padx=16)
+
+    @staticmethod
+    def _tree_scrollbars(frame, tree):
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(0, weight=1)
+        tree.grid(row=0, column=0, sticky="nsew")
+        vertical = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
+        horizontal.grid(row=1, column=0, sticky="ew")
+        tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+
+    def _focus_search(self, event=None):
+        entry = self.search_entry if self.notebook.index("current") == 0 else self.sess_search_entry
+        entry.focus_set()
+        entry.selection_range(0, "end")
+        return "break"
+
+    def _queue_search(self, kind):
+        job = self._search_jobs.get(kind)
+        if job:
+            self.root.after_cancel(job)
+        def run():
+            self._search_jobs.pop(kind, None)
+            (self.refresh_exports if kind == "files" else self._refresh_sessions)()
+        self._search_jobs[kind] = self.root.after(250, run)
+
+    def _on_tab_changed(self, event=None):
+        if self.notebook.index("current") == 1:
+            self._refresh_sessions()
+
+    def refresh_all(self):
+        self.refresh_exports()
+        self._refresh_sessions(force=True)
+        self.refresh_status()
 
     # ---- status ----
     def refresh_status(self):
@@ -425,10 +541,14 @@ class AgentLogGUI:
         else:
             self.status_var.set("状态: 已停止")
         self._running = running
+        self.status_label.configure(foreground=theme.ACCENT if running else theme.SUB)
+        self.start_button.state(["disabled"] if running else ["!disabled"])
+        for button in (self.stop_button, self.restart_button):
+            button.state(["!disabled"] if running else ["disabled"])
 
     def _tick(self):
         self.refresh_status()
-        self.root.after(3000, self._tick)
+        self._timer = self.root.after(3000, self._tick)
 
     # ---- actions ----
     def do_start(self):
@@ -569,6 +689,9 @@ class AgentLogGUI:
             
             core.scan_once(state)
             core.save_state(state)
+            self._session_cache = None
+            if self.notebook.index("current") == 1:
+                self._refresh_sessions(force=True)
             self.hint.set(f"已扫描 (格式: {','.join(formats)}, "
                          f"思考: {'是' if core.config.INCLUDE_THINKING else '否'})。")
         except Exception as e:
@@ -635,7 +758,10 @@ class AgentLogGUI:
             if c == col:
                 text += " ↑" if not self._sess_sort_reverse else " ↓"
             self.session_tree.heading(c, text=text)
-        
+        self._apply_session_sort()
+
+    def _apply_session_sort(self):
+        col = self._sess_sort_col
         # Get all items with their values
         items = []
         for item in self.session_tree.get_children():
@@ -646,8 +772,8 @@ class AgentLogGUI:
             val = vals[idx] if idx < len(vals) else ""
             # msg_count is numeric - sort numerically, not as text
             # ("10" must not sort before "9").
-            if col == "msg_count" and str(val).isdigit():
-                val = int(val)
+            if col == "msg_count":
+                val = int(val) if str(val).isdigit() else -1
             items.append((val, item, tags))
         
         # Sort items
@@ -720,6 +846,7 @@ class AgentLogGUI:
     def _update_sel_count(self):
         n = len(self.tree.selection())
         total = len(self.tree.get_children())
+        self.select_all_var.set(total > 0 and n == total)
         if n == 0:
             self.sel_count_var.set(f"共 {total} 项")
         else:
@@ -778,7 +905,7 @@ class AgentLogGUI:
                 import json
                 with open(full, encoding="utf-8") as fh:
                     data = json.load(fh)
-                n = len(data.get("messages") or [])
+                n = len(data.get("messages") or []) if isinstance(data, dict) else "?"
             else:
                 if AgentLogGUI._MSG_COUNT_RE is None:
                     import re
@@ -798,9 +925,14 @@ class AgentLogGUI:
         return n
 
     def refresh_exports(self):
+        selected_paths = {self.tree.item(item, "tags")[0] for item in self.tree.selection()}
+        scroll = self.tree.yview()
         for item in self.tree.get_children():
             self.tree.delete(item)
         if not os.path.isdir(OUTPUT_ROOT):
+            self._update_sel_count()
+            self.file_empty.place(relx=.5, rely=.5, anchor="center")
+            self.hero.itemconfigure(self._hero_count, text="等待首次归档")
             return
 
         # Collect all agents and items
@@ -818,7 +950,10 @@ class AgentLogGUI:
                     continue
                 full = os.path.join(adir, fn)
                 if os.path.isfile(full):
-                    mtime = os.path.getmtime(full)
+                    try:
+                        mtime = os.stat(full).st_mtime_ns
+                    except OSError:
+                        continue
                     all_items.append((agent, fn, full, False, mtime))
 
             # Thinking files (in _thinking subfolder)
@@ -829,7 +964,10 @@ class AgentLogGUI:
                         continue
                     full = os.path.join(think_dir, fn)
                     if os.path.isfile(full):
-                        mtime = os.path.getmtime(full)
+                        try:
+                            mtime = os.stat(full).st_mtime_ns
+                        except OSError:
+                            continue
                         all_items.append((agent, fn, full, True, mtime))
 
         # Update agent filter dropdown
@@ -874,23 +1012,41 @@ class AgentLogGUI:
 
             # Format mtime
             from datetime import datetime
-            mtime_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+            mtime_str = datetime.fromtimestamp(mtime / 1e9).strftime("%Y-%m-%d %H:%M")
 
             # Message count from the export header (cheap: head lines only;
             # json exports have no header count, count via parse)
             nmsgs = self._read_msg_count(full, fn, mtime)
 
-            self.tree.insert("", "end", text=display_fn,
-                             values=(agent, fn, nmsgs, mtime_str), tags=(full,))
+            item = self.tree.insert("", "end", text=display_fn,
+                                    values=(agent, fn, nmsgs, mtime_str), tags=(full,))
+            if full in selected_paths:
+                self.tree.selection_add(item)
 
         # Apply current sort (default: mtime descending)
         self._apply_tree_sort()
+        if scroll:
+            self.tree.yview_moveto(scroll[0])
+        self._update_sel_count()
+        if self.tree.get_children():
+            self.file_empty.place_forget()
+        else:
+            self.file_empty.configure(text="没有匹配的文件，试试其他筛选条件或搜索词。")
+            self.file_empty.place(relx=.5, rely=.5, anchor="center")
+        self.hero.itemconfigure(self._hero_count,
+                               text=f"{len(all_items)} 份归档  /  {len(agents_set)} 个 Agent")
+        live_keys = {(full, mtime) for _, _, full, _, mtime in all_items}
+        self._msg_count_cache = {key: value for key, value in
+                                 getattr(self, "_msg_count_cache", {}).items() if key in live_keys}
 
-        # Refresh session list
-        self._refresh_sessions()
-
-    def _refresh_sessions(self):
+    def _refresh_sessions(self, force=False):
         """Refresh the session list (data layer: agentlog.gui.sessions)."""
+        if force or self._session_cache is None:
+            self._load_sessions_async()
+            if self._session_cache is None:
+                self.session_empty.configure(text="正在读取会话，您可以继续操作其他功能…")
+                self.session_empty.place(relx=.5, rely=.5, anchor="center")
+                return
         for item in self.session_tree.get_children():
             self.session_tree.delete(item)
 
@@ -898,7 +1054,7 @@ class AgentLogGUI:
         search_key = (self.sess_search_var.get().strip().lower()
                       if hasattr(self, "sess_search_var") else "")
 
-        sessions, agents = collect_sessions(sel_agent, search_key)
+        all_sessions, agents = self._session_cache
 
         agent_list = ["全部"] + agents
         if hasattr(self, "sess_agent_menu"):
@@ -906,6 +1062,12 @@ class AgentLogGUI:
             self.sess_agent_menu["values"] = agent_list
             if current_agent not in agent_list:
                 self.sess_agent_var.set("全部")
+                sel_agent = "全部"
+
+        sessions = [row for row in all_sessions
+                    if (sel_agent == "全部" or row[0] == sel_agent)
+                    and (not search_key or any(search_key in str(row[i]).lower()
+                                               for i in (0, 1, 2, 3, 7)))]
 
         for (agent, project, conv_title, sid_short, start_time, update_time,
              msg_count, full_sid, directory) in sessions:
@@ -914,6 +1076,43 @@ class AgentLogGUI:
                 values=(agent, project, conv_title or "", sid_short,
                         start_time, update_time, msg_count),
                 tags=(full_sid, directory, conv_title or ""))
+        self._apply_session_sort()
+        if sessions:
+            self.session_empty.place_forget()
+        else:
+            self.session_empty.configure(text="暂无匹配的会话，试试其他 Agent 或搜索词。")
+            self.session_empty.place(relx=.5, rely=.5, anchor="center")
+
+    def _load_sessions_async(self):
+        """Keep SQLite / transcript parsing off the Tk event loop."""
+        if self._session_loading:
+            return
+        self._session_loading = True
+        results = queue.SimpleQueue()
+
+        def work():
+            try:
+                results.put((collect_sessions(), None))
+            except Exception as exc:
+                results.put((None, str(exc)))
+
+        def poll():
+            self._session_job = None
+            try:
+                result, error = results.get_nowait()
+            except queue.Empty:
+                self._session_job = self.root.after(80, poll)
+                return
+            self._session_loading = False
+            if error is not None:
+                self.hint.set(f"读取会话失败: {error}")
+                self.session_empty.configure(text="读取会话失败，请点击「刷新会话」重试。")
+                return
+            self._session_cache = result
+            self._refresh_sessions()
+
+        threading.Thread(target=work, name="agentlog-session-list", daemon=True).start()
+        self._session_job = self.root.after(80, poll)
 
 
     def open_selected(self, event):
@@ -1030,6 +1229,9 @@ class AgentLogGUI:
         self.minimize()
 
     def quit_app(self):
+        for job in list(self._search_jobs.values()) + [self._wp_job, self._session_job]:
+            if job:
+                self.root.after_cancel(job)
         if self.tray_teardown:
             try:
                 self.tray_teardown()

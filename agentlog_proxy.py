@@ -14,6 +14,8 @@
 # Recording covers:
 #   Anthropic  POST .../v1/messages          (stream + non-stream)
 #   OpenAI     POST .../v1/chat/completions  (stream + non-stream)
+#   Responses POST .../responses            (stream + non-stream)
+#   Gemini    POST ...:generateContent / ...:streamGenerateContent
 # Everything else is forwarded untouched. Stdlib only.
 #
 # Standalone:  python agentlog_proxy.py [port]
@@ -27,6 +29,9 @@ import sys
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlsplit, urlunsplit
+
+from agentlog.extract import extract_text
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CAPTURE_DIR = os.path.join(HERE, "capture")
@@ -39,19 +44,41 @@ DEFAULT_UPSTREAMS = {
     "codebuddy": None,
     "opencode": None,
     "pi": None,
+    "codex": "api.openai.com",
+    "gemini": "generativelanguage.googleapis.com",
 }
 
 HOST_RE = re.compile(r"^[A-Za-z0-9._-]+(:\d+)?$")
+AGENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+ROUTES_FILE = os.path.join(HERE, "routes.json")
 # Working directory as stated by the agent inside its system prompt
 # (Claude Code style "Working directory: E:\path", markdown headings and
 # <cwd> tags included).
 CWD_RE = re.compile(
     r"(?:Working directory|Current (?:working )?directory|工作目录)"
-    r"[:：]\s*([A-Za-z]:[^\r\n\s\"'`]*|/[^\r\n\s\"'`]*)"
+    r"[:：]\s*[\"'`]?([A-Za-z]:[^\r\n\"'`<>]*|/[^\r\n\"'`<>]*)"
 )
 CWD_TAG_RE = re.compile(r"<cwd>([^<\r\n]+)</cwd>")
 
 _write_lock = threading.Lock()
+
+
+def load_routes():
+    """Named upstreams can chain to an existing gateway, with any URL prefix.
+
+    Read on each request so adding an agent does not require a daemon restart.
+    Credentials stay in the CLI; this file contains only routing information.
+    """
+    try:
+        with open(ROUTES_FILE, encoding="utf-8") as fh:
+            routes = json.load(fh)["routes"]
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ValueError("invalid routes.json") from exc
+    if not isinstance(routes, dict):
+        raise ValueError("routes.json: routes must be an object")
+    return routes
 
 
 def norm_cwd(s):
@@ -82,8 +109,11 @@ def _extract_cwd(body):
         for b in sysv:
             if isinstance(b, dict) and b.get("text"):
                 texts.append(str(b["text"]))
-    for m in body.get("messages") or []:
-        if isinstance(m, dict) and m.get("role") == "system":
+    for key in ("instructions",):
+        if isinstance(body.get(key), str):
+            texts.append(body[key])
+    for m in _request_messages(body):
+        if isinstance(m, dict) and m.get("role") in ("system", "developer", "user"):
             c = m.get("content")
             if isinstance(c, str):
                 texts.append(c)
@@ -91,15 +121,34 @@ def _extract_cwd(body):
                 for b in c:
                     if isinstance(b, dict) and b.get("text"):
                         texts.append(str(b["text"]))
-    for t in texts:
-        m = CWD_RE.search(t) or CWD_TAG_RE.search(t)
+    system_instruction = body.get("systemInstruction") or {}
+    texts.extend(b["text"] for b in system_instruction.get("parts", [])
+                 if isinstance(b, dict) and isinstance(b.get("text"), str))
+    metadata = body.get("metadata") or {}
+    explicit = body.get("cwd") or metadata.get("cwd")
+    if isinstance(explicit, str) and explicit.strip():
+        return norm_cwd(explicit.strip())
+    for t in reversed(texts):
+        m = CWD_TAG_RE.search(t) or CWD_RE.search(t)
         if m:
-            return norm_cwd(m.group(1))
+            return norm_cwd(m.group(1).strip())
     return None
 
 
+def _request_messages(body):
+    messages = body.get("messages")
+    if messages is None:
+        messages = body.get("input")
+    if isinstance(messages, str):
+        return [{"role": "user", "content": messages}]
+    if messages is None and isinstance(body.get("contents"), list):
+        return [{"role": m.get("role", "user"), "content": m.get("parts", [])}
+                for m in body["contents"] if isinstance(m, dict)]
+    return messages if isinstance(messages, list) else []
+
+
 def _last_user_text(body):
-    for m in reversed(body.get("messages") or []):
+    for m in reversed(_request_messages(body)):
         if not isinstance(m, dict) or m.get("role") != "user":
             continue
         c = m.get("content")
@@ -116,7 +165,7 @@ def _last_user_text(body):
 
 def record_turn(agent, cwd, user_text, assistant_text, model, minor):
     # Append one normalized Q/A turn to capture/<agent>/<YYYYMMDD>.jsonl.
-    if not user_text and not assistant_text:
+    if not AGENT_RE.fullmatch(agent) or (not user_text and not assistant_text):
         return
     try:
         adir = os.path.join(CAPTURE_DIR, agent)
@@ -177,12 +226,45 @@ class _OpenAIStream(object):
         return "".join(self.text)
 
 
+class _ResponsesStream(object):
+    def __init__(self):
+        self.parts = {}
+        self.final = None
+        self.done = False
+
+    def feed_event(self, data):
+        kind = data.get("type")
+        key = (data.get("output_index", 0), data.get("content_index", 0))
+        if kind == "response.output_text.delta":
+            self.parts[key] = self.parts.get(key, "") + data.get("delta", "")
+        elif kind == "response.output_text.done":
+            self.parts[key] = data.get("text", self.parts.get(key, ""))
+        elif kind == "response.completed":
+            response = data.get("response") or {}
+            if "output" in response or "output_text" in response:
+                self.final = _parse_responses_response(response)
+            self.done = True
+
+    def result(self):
+        if self.final is not None:
+            return self.final
+        return "".join(self.parts[k] for k in sorted(self.parts))
+
+
+class _GeminiStream(object):
+    def __init__(self):
+        self.text = []
+
+    def feed_event(self, data):
+        self.text.append(_parse_gemini_response(data))
+
+    def result(self):
+        return "".join(self.text)
+
+
 def _parse_anthropic_request(body):
-    # minor = background/utility call. Requires BOTH no tools and a tiny
-    # message list: tools-less real conversations do exist, so the tools
-    # flag alone would silently drop them.
-    minor = (not body.get("tools")
-             and len(body.get("messages") or []) < 3)
+    # A short tools-free request can be a real conversation. Keep it.
+    minor = False
     return (_last_user_text(body), _extract_cwd(body),
             body.get("model"), minor)
 
@@ -195,21 +277,54 @@ def _parse_anthropic_response(body):
 
 def _parse_openai_request(body):
     cwd = _extract_cwd(body)
-    # background/utility calls: no tools and few messages
-    minor = not body.get("tools") and len(body.get("messages") or []) < 3
+    minor = False
     return (_last_user_text(body), cwd, body.get("model"), minor)
 
 
 def _parse_openai_response(body):
     try:
-        return ((body["choices"][0].get("message") or {}).get("content") or "").strip()
+        return extract_text((body["choices"][0].get("message") or {}).get("content"))[0]
     except (KeyError, IndexError, TypeError):
         return ""
 
 
-def _split_event(buf):
-    i = buf.index(b"\n\n")
-    return buf[:i], buf[i + 2:]
+def _parse_responses_response(body):
+    parts = []
+    for item in body.get("output") or []:
+        if (isinstance(item, dict) and item.get("type") == "message"
+                and item.get("role", "assistant") == "assistant"):
+            text, _ = extract_text(item.get("content"))
+            if text:
+                parts.append(text)
+    return "\n".join(parts) or body.get("output_text") or ""
+
+
+def _gemini_text(parts):
+    return "".join(p["text"] for p in parts
+                   if isinstance(p, dict) and isinstance(p.get("text"), str)
+                   and not p.get("thought"))
+
+
+def _parse_gemini_response(body):
+    if isinstance(body, list):  # non-SSE streaming transport
+        return "".join(_parse_gemini_response(chunk) for chunk in body)
+    candidates = body.get("candidates") or []
+    if not candidates:
+        return ""
+    return _gemini_text((candidates[0].get("content") or {}).get("parts") or [])
+
+
+def _protocol(path):
+    path = urlsplit(path).path.rstrip("/")
+    if path.endswith("/messages"):
+        return "anthropic"
+    if path.endswith("/chat/completions"):
+        return "openai"
+    if path.endswith("/responses"):
+        return "responses"
+    if path.endswith((":generateContent", ":streamGenerateContent")):
+        return "gemini"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -222,20 +337,37 @@ class ProxyHandler(BaseHTTPRequestHandler):
         pass
 
     def _upstream_and_path(self):
-        parts = self.path.lstrip("/").split("/")
+        incoming = urlsplit(self.path)
+        parts = incoming.path.lstrip("/").split("/")
         agent = parts[0] if parts else ""
+        if not AGENT_RE.fullmatch(agent):
+            raise ValueError("invalid agent name (use letters, digits, _ or -)")
         rest = parts[1:]
-        upstream = None
-        if rest and "." in rest[0] and HOST_RE.match(rest[0]):
-            upstream = rest[0]
+        route = load_routes().get(agent) or {}
+        if isinstance(route, str):
+            route = {"upstream": route}
+        if not isinstance(route, dict):
+            raise ValueError("invalid route for " + agent)
+        upstream = route.get("upstream")
+        if not upstream and rest and ("." in rest[0] or rest[0].split(":")[0] == "localhost") and HOST_RE.fullmatch(rest[0]):
+            host = rest[0]
+            scheme = "http" if host.split(":")[0] in ("127.0.0.1", "localhost") else "https"
+            upstream = scheme + "://" + host
             rest = rest[1:]
-        else:
-            upstream = DEFAULT_UPSTREAMS.get(agent)
-        upstream_port = 443
-        if isinstance(upstream, str) and ":" in upstream:
-            upstream, _, port = upstream.partition(":")
-            upstream_port = int(port)
-        return agent, upstream, upstream_port, "/" + "/".join(rest)
+        if not upstream:
+            host = DEFAULT_UPSTREAMS.get(agent)
+            upstream = "https://" + host if host else None
+        if not upstream:
+            return agent, None, "", route.get("cwd")
+        target = urlsplit(upstream)
+        if (target.scheme not in ("http", "https") or not target.hostname
+                or target.username or target.password or target.query or target.fragment):
+            raise ValueError("upstream must be an http(s) URL without credentials or query")
+        # Validate the port here, before attempting to forward.
+        target.port
+        path = target.path.rstrip("/") + "/" + "/".join(rest)
+        fwd_path = urlunsplit(("", "", path, incoming.query, ""))
+        return agent, target, fwd_path, route.get("cwd")
 
     def _read_body(self):
         te = (self.headers.get("Transfer-Encoding") or "").lower()
@@ -258,12 +390,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _is_recordable(path):
-        return (path.endswith("/v1/messages")
-                or path.endswith("/v1/chat/completions"))
+        return _protocol(path) is not None
 
     @staticmethod
     def _is_anthropic(path):
-        return path.endswith("/v1/messages")
+        return _protocol(path) == "anthropic"
 
     def do_POST(self):
         self._forward()
@@ -284,9 +415,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self._forward()
 
     def _forward(self):
-        agent, upstream, upstream_port, fwd_path = self._upstream_and_path()
+        try:
+            agent, target, fwd_path, route_cwd = self._upstream_and_path()
+        except (ValueError, TypeError) as exc:
+            self.close_connection = True
+            self._respond_error(400, "agentlog proxy: " + str(exc))
+            return
         body = self._read_body()
-        if not upstream:
+        if not target:
             self._respond_error(404, "agentlog proxy: no upstream for /"
                                 + agent + "/ - use /" + agent + "/<host>/...")
             return
@@ -296,12 +432,25 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if self.command == "POST" and self._is_recordable(fwd_path):
             try:
                 req = json.loads(body.decode("utf-8"))
-                if self._is_anthropic(fwd_path):
+                protocol = _protocol(fwd_path)
+                if protocol == "anthropic":
                     user, cwd, model, minor = _parse_anthropic_request(req)
                     parser = _AnthropicStream()
+                elif protocol == "gemini":
+                    user = ""
+                    for message in reversed(req.get("contents") or []):
+                        if message.get("role", "user") == "user":
+                            user = _gemini_text(message.get("parts") or [])
+                            if user:
+                                break
+                    cwd = _extract_cwd(req)
+                    model = urlsplit(fwd_path).path.rsplit("/", 1)[-1].split(":")[0]
+                    minor = False
+                    parser = _GeminiStream()
                 else:
                     user, cwd, model, minor = _parse_openai_request(req)
-                    parser = _OpenAIStream()
+                    parser = _ResponsesStream() if protocol == "responses" else _OpenAIStream()
+                cwd = unquote(self.headers.get("X-Agentlog-Cwd") or "") or cwd or route_cwd
                 rec = {"user": user, "cwd": cwd, "model": model,
                        "minor": minor, "parser": parser}
             except Exception:
@@ -312,25 +461,31 @@ class ProxyHandler(BaseHTTPRequestHandler):
         for k, v in self.headers.items():
             if k.lower() in ("host", "connection", "accept-encoding",
                              "content-length", "transfer-encoding",
-                             "proxy-connection", "keep-alive"):
+                             "proxy-connection", "keep-alive", "x-agentlog-cwd"):
                 continue
             hdrs[k] = v
-        hdrs["Host"] = upstream
+        hdrs["Host"] = target.netloc
         hdrs["Accept-Encoding"] = "identity"
         try:
-            if upstream in ("127.0.0.1", "localhost"):
+            if target.scheme == "http":
                 # plain HTTP loopback: lets tests (or local gateways) plug in
                 conn = http.client.HTTPConnection(
-                    upstream, upstream_port, timeout=600)
+                    target.hostname, target.port, timeout=600)
             else:
                 conn = http.client.HTTPSConnection(
-                    upstream, upstream_port, timeout=600,
+                    target.hostname, target.port, timeout=600,
                     context=ssl.create_default_context())
             conn.request(self.command, fwd_path, body=body, headers=hdrs)
             resp = conn.getresponse()
         except Exception as e:
+            if "conn" in locals():
+                conn.close()
             self._respond_error(502, "agentlog proxy: upstream error: " + str(e))
             return
+
+        # Failed upstream calls are retried by many CLIs; do not log them as Q/A.
+        if not 200 <= resp.status < 300:
+            rec = None
 
         # --- relay response (recording when applicable) ---
         resp_headers = [(k, v) for k, v in resp.getheaders()
@@ -364,9 +519,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     chunk = resp.read1(65536)
                     if not chunk:
                         break
-                    buf.extend(chunk)
                     self._write_chunk(bytes(chunk))
                     if rec is not None:
+                        buf.extend(chunk)
                         self._feed_sse(rec, buf)
             except Exception:
                 pass
@@ -392,18 +547,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # Only new events are consumed; buf keeps the (possibly incomplete)
         # tail. buf is a bytearray, mutated in place.
         parser = rec["parser"]
-        while b"\n\n" in buf:
-            raw, rest = _split_event(buf)
-            buf[:] = rest
-            for line in raw.split(b"\n"):
-                if line.startswith(b"data:"):
-                    payload = line[5:].strip()
-                    if not payload or payload == b"[DONE]":
-                        continue
-                    try:
-                        parser.feed_event(json.loads(payload.decode("utf-8")))
-                    except Exception:
-                        pass
+        while True:
+            separator = re.search(br"\r?\n\r?\n", buf)
+            if separator is None:
+                break
+            raw = bytes(buf[:separator.start()])
+            del buf[:separator.end()]
+            payload = b"\n".join(line[5:].lstrip() for line in raw.splitlines()
+                                  if line.startswith(b"data:"))
+            if not payload or payload == b"[DONE]":
+                continue
+            try:
+                parser.feed_event(json.loads(payload.decode("utf-8")))
+            except (ValueError, TypeError, AttributeError, KeyError):
+                pass
 
     def _finish_stream(self, agent, rec, buf):
         try:
@@ -417,6 +574,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         try:
             if self._is_anthropic(fwd_path):
                 text = _parse_anthropic_response(json.loads(data.decode("utf-8")))
+            elif _protocol(fwd_path) == "responses":
+                text = _parse_responses_response(json.loads(data.decode("utf-8")))
+            elif _protocol(fwd_path) == "gemini":
+                text = _parse_gemini_response(json.loads(data.decode("utf-8")))
             else:
                 text = _parse_openai_response(json.loads(data.decode("utf-8")))
             record_turn(agent, rec["cwd"], rec["user"], text,

@@ -8,7 +8,7 @@ from datetime import datetime
 
 from .. import extract as _extract
 from ..opencode_db import FORK_SUFFIX_RE, opencode_db_path
-from ..parsers import parse_claude, parse_codebuddy, parse_pi
+from ..parsers import AGENTS, iter_transcripts
 from ..timeutil import parse_ts
 
 # (agent, project, title, sid_short, start_time, update_time, msg_count, full_sid, cwd)
@@ -90,53 +90,42 @@ def collect_sessions(sel_agent="全部", search_key=""):
         except Exception:
             pass
 
-    # 2. JSONL agents (codebuddy, pi, claude)
-    jsonl_agents = [
-        ("codebuddy", os.path.expanduser("~/.codebuddy/projects"),
-         parse_codebuddy),
-        ("pi", os.path.expanduser("~/.pi/agent/sessions"), parse_pi),
-        ("claude", os.path.expanduser("~/.claude/projects"), parse_claude),
-    ]
-    from ..config import IGNORE_DIR_PARTS
-    for agent_name, base_dir, parser in jsonl_agents:
-        if not os.path.isdir(base_dir):
+    # 2. All configured JSONL agents, including Codex and custom entries.
+    for watch in AGENTS:
+        if watch.get("source") == "opencode_db":
             continue
-        for root, dirs, files in os.walk(base_dir):
-            dirs[:] = [d for d in dirs if d not in IGNORE_DIR_PARTS]
-            for fn in files:
-                if not fn.endswith(".jsonl"):
+        agent_name, parser = watch["agent"], watch["parser"]
+        for full_path in iter_transcripts(watch):
+            try:
+                cwd, sid, title, start_dt, msgs = parser(full_path)
+            except Exception:
+                continue
+            if not msgs:
+                continue
+            if not sid:
+                sid = os.path.basename(full_path)[:-6]  # strip ".jsonl"
+            sid_clean = sid[4:] if sid.startswith("ses_") else sid
+            sid_short = sid_clean[:8] if len(sid_clean) > 8 else sid_clean
+            conv_title = _extract.clean_title(title) or _extract.first_user_title(msgs)
+            try:
+                mtime = os.stat(full_path).st_mtime
+            except OSError:
+                continue
+            project = cwd or "unknown"
+            start_time = start_dt.strftime("%Y-%m-%d %H:%M") if start_dt else "unknown"
+            update_time = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+            agents_set.add(agent_name)
+            if sel_agent != "全部" and agent_name != sel_agent:
+                continue
+            if search_key:
+                if (search_key not in project.lower()
+                        and search_key not in (conv_title or "").lower()
+                        and search_key not in sid_short.lower()
+                        and search_key not in agent_name.lower()):
                     continue
-                full_path = os.path.join(root, fn)
-                try:
-                    cwd, sid, title, start_dt, msgs = parser(full_path)
-                except Exception:
-                    continue
-                if not msgs:
-                    continue
-                if not sid:
-                    sid = fn[:-6]  # strip ".jsonl"
-                sid_clean = sid[4:] if sid.startswith("ses_") else sid
-                sid_short = sid_clean[:8] if len(sid_clean) > 8 else sid_clean
-                conv_title = _extract.clean_title(title) or _extract.first_user_title(msgs)
-                try:
-                    mtime = os.stat(full_path).st_mtime
-                except OSError:
-                    continue
-                project = cwd or "unknown"
-                start_time = start_dt.strftime("%Y-%m-%d %H:%M") if start_dt else "unknown"
-                update_time = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
-                agents_set.add(agent_name)
-                if sel_agent != "全部" and agent_name != sel_agent:
-                    continue
-                if search_key:
-                    if (search_key not in project.lower()
-                            and search_key not in (conv_title or "").lower()
-                            and search_key not in sid_short.lower()
-                            and search_key not in agent_name.lower()):
-                        continue
-                sessions.append((agent_name, project, conv_title, sid_short,
-                                 start_time, update_time, len(msgs), sid,
-                                 cwd or ""))
+            sessions.append((agent_name, project, conv_title, sid_short,
+                             start_time, update_time, len(msgs), sid,
+                             cwd or ""))
 
     sessions.sort(key=lambda x: x[5], reverse=True)
     return sessions, sorted(agents_set)

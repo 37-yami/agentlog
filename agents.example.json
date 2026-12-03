@@ -1,6 +1,11 @@
 {
   "agents": [
     {
+      "name": "workbuddy",
+      "parser": "codebuddy",
+      "globs": ["~/.workbuddy/projects/**/*.jsonl"]
+    },
+    {
       "name": "codebuddy",
       "parser": "codebuddy",
       "globs": ["~/.codebuddy/projects/**/*.jsonl"]
@@ -25,8 +30,8 @@
     },
     {
       "name": "codex",
-      "parser": "generic",
-      "globs": ["~/.codex/**/*.jsonl", "~/.config/codex/**/*.jsonl"]
+      "parser": "codex",
+      "globs": ["~/.codex/sessions/**/*.jsonl", "~/.codex/archived_sessions/**/*.jsonl", "~/.config/codex/sessions/**/*.jsonl"]
     },
     {
       "name": "mimo",

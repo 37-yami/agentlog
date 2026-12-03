@@ -1,5 +1,5 @@
 """Best-effort parser for any JSONL transcript that uses a
-message/role/content shape (e.g. codex, mimo, or unknown agents)."""
+message/role/content shape (e.g. mimo or unknown agents)."""
 import json
 import os
 

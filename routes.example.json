@@ -1,0 +1,14 @@
+{
+  "routes": {
+    "my-agent": {
+      "upstream": "https://api.openai.com"
+    },
+    "my-gateway": {
+      "upstream": "http://127.0.0.1:8045",
+      "cwd": "E:/path/to/project"
+    },
+    "custom-provider": {
+      "upstream": "https://relay.example.com/api"
+    }
+  }
+}

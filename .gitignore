@@ -16,6 +16,7 @@ __pycache__/
 
 # Local agent config (users keep their own)
 agents.json
+routes.json
 
 # Generated launcher shortcuts (machine-specific absolute paths)
 # Ignore all .lnk files except the one in the repo root

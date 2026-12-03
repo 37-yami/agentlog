@@ -1,5 +1,4 @@
 """Daemon: scan orchestration, JSONL ingestion and the watch loop."""
-import glob
 import json
 import os
 import time
@@ -7,12 +6,12 @@ from datetime import datetime, timezone
 
 from . import config
 from .capture import CAPTURE_DIR, PROXY_PORT, covered_key, ingest_capture, norm_cwd
-from .config import (IGNORE_DIR_PARTS, LOG_FILE, POLL_SECONDS,
+from .config import (LOG_FILE, POLL_SECONDS,
                      STATE_FILE)
 from .export import cleanup_exports, write_export
 from .extract import clean_title, first_user_title, is_probe
 from .opencode_db import ingest_opencode_db
-from .parsers import AGENTS
+from .parsers import AGENTS, iter_transcripts
 from .timeutil import fmt, path_tail
 
 
@@ -47,37 +46,32 @@ def collect_jsonl_groups(watch):
 
     Shared by the export ingestion and the manual prune so both see exactly
     the same grouping (and therefore the same dedupe keys)."""
-    agent = watch["agent"]
     groups = {}
-    for pattern in watch["globs"]:
-        for path in glob.glob(pattern, recursive=True):
-            parts = path.replace("\\", "/").split("/")
-            if any(p in IGNORE_DIR_PARTS for p in parts):
-                continue
-            try:
-                st = os.stat(path)
-            except OSError:
-                continue
-            try:
-                cwd, sid, title, start, msgs = watch["parser"](path)
-            except Exception as e:
-                log(f"[parse-error] {path}: {e}")
-                continue
-            cwd = norm_cwd(cwd)
-            if not cwd or not msgs:
-                continue
-            # Skip connectivity probes (same rule as the opencode ingestion).
-            if is_probe(msgs):
-                continue
-            title = clean_title(title) or first_user_title(msgs)
-            if not title:
-                continue
-            g = groups.setdefault((cwd, title),
-                                  {"msgs": [], "start": None, "mtime": 0.0})
-            g["msgs"].extend(msgs)
-            if g["start"] is None:
-                g["start"] = start
-            g["mtime"] = max(g["mtime"], st.st_mtime)
+    for path in iter_transcripts(watch):
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        try:
+            cwd, sid, title, start, msgs = watch["parser"](path)
+        except Exception as e:
+            log(f"[parse-error] {path}: {e}")
+            continue
+        cwd = norm_cwd(cwd)
+        if not cwd or not msgs:
+            continue
+        # Skip connectivity probes (same rule as the opencode ingestion).
+        if is_probe(msgs):
+            continue
+        title = clean_title(title) or first_user_title(msgs)
+        if not title:
+            continue
+        g = groups.setdefault((cwd, title),
+                              {"msgs": [], "start": None, "mtime": 0.0})
+        g["msgs"].extend(msgs)
+        if g["start"] is None:
+            g["start"] = start
+        g["mtime"] = max(g["mtime"], st.st_mtime)
     for g in groups.values():
         seen = set()
         uniq = []
@@ -113,6 +107,8 @@ def ingest_jsonl_agent(watch, state):
     # Drop superseded files (per-session exports, older merges, or everything
     # when the capture covers the project).
     for cwd in {c for (c, _t) in groups}:
+        if covered_key(agent, cwd) in state.get("_capture_covered", {}):
+            continue  # the untitled export belongs to capture, not this scan
         cleanup_exports(agent, cwd, keep.get(cwd, set()), log=log)
 
 

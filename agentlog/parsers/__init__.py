@@ -4,13 +4,15 @@ Adjust via agents.json (overrides/additions) without touching code.
 """
 import json
 import os
+import glob
 
-from ..config import HERE
+from ..config import HERE, IGNORE_DIR_PARTS
 from .codebuddy import parse_codebuddy
 from .pi import parse_pi
 from .claude import parse_claude
 from .opencode import parse_opencode
 from .generic import parse_generic
+from .codex import parse_codex, codex_identity
 
 PARSERS = {
     "codebuddy": parse_codebuddy,
@@ -18,11 +20,15 @@ PARSERS = {
     "claude": parse_claude,
     "opencode": parse_opencode,
     "generic": parse_generic,
+    "codex": parse_codex,
 }
 
 DEFAULT_AGENTS = [
     {"name": "codebuddy", "parser": "codebuddy",
      "globs": [r"~/.codebuddy/projects/**/*.jsonl"]},
+    {"name": "workbuddy", "parser": "codebuddy",
+     "globs": [os.path.join(os.environ.get("WORKBUDDY_HOME") or "~/.workbuddy",
+                            "projects/**/*.jsonl")]},
     {"name": "pi", "parser": "pi",
      "globs": [r"~/.pi/agent/sessions/**/*.jsonl"]},
     {"name": "claude", "parser": "claude",
@@ -31,9 +37,13 @@ DEFAULT_AGENTS = [
      "source": "opencode_db",
      "globs": [r"~/.config/opencode/**/session/*.jsonl",
                r"~/.local/share/opencode/**/*.jsonl"]},
+    {"name": "codex", "parser": "codex",
+     "globs": [os.path.join(os.environ.get("CODEX_HOME") or "~/.codex",
+                            "sessions/**/*.jsonl"),
+               os.path.join(os.environ.get("CODEX_HOME") or "~/.codex",
+                            "archived_sessions/**/*.jsonl"),
+               r"~/.config/codex/sessions/**/*.jsonl"]},
     # Best-effort stubs for future agents (adjust globs/parser as needed):
-    {"name": "codex", "parser": "generic",
-     "globs": [r"~/.codex/**/*.jsonl", r"~/.config/codex/**/*.jsonl"]},
     {"name": "mimo", "parser": "generic",
      "globs": [r"~/.mimo/**/*.jsonl", r"~/.config/mimo/**/*.jsonl"]},
 ]
@@ -61,6 +71,34 @@ def load_agents():
             entry["source"] = a["source"]
         result.append(entry)
     return result
+
+
+def iter_transcripts(watch):
+    """Use the same discovery and exclusion rules for exports and the GUI."""
+    seen = set()
+    codex_copies = {}
+    for pattern in watch["globs"]:
+        for path in glob.iglob(pattern, recursive=True):
+            key = os.path.normcase(os.path.abspath(path))
+            if key in seen or any(p in IGNORE_DIR_PARTS
+                                  for p in path.replace("\\", "/").split("/")):
+                continue
+            seen.add(key)
+            if watch["parser"] is parse_codex:
+                sid, priority, source = codex_identity(path)
+                if sid:
+                    try:
+                        stat = os.stat(path)
+                    except OSError:
+                        continue
+                    rank = priority, stat.st_mtime_ns, stat.st_size
+                    previous = codex_copies.get(sid)
+                    if previous is None or rank > previous[0]:
+                        codex_copies[sid] = rank, path
+                    continue
+            yield path
+    for rank, path in codex_copies.values():
+        yield path
 
 
 AGENTS = load_agents()

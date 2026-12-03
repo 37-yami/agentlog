@@ -21,6 +21,7 @@ from agentlog import config
 from .desktop_data import filter_exports, list_exports, load_settings, read_preview, save_settings
 from .desktop_widgets import AgentDelegate, NumberItem, Table, TitleDelegate, icon, label, panel, stylesheet
 from .sessions import collect_sessions
+from .daily_view import DailyView
 from .i18n import tr
 from .appearance import PRESETS, contrast, make_tokens, normalize_settings, number, rgba, valid_color
 from .window_chrome import TitleBar, create_resize_handles, position_resize_handles
@@ -425,8 +426,8 @@ class DesktopWindow(QMainWindow):
         side.addSpacing(6)
         self.navigation = QButtonGroup(self)
         self.navigation.setExclusive(True)
-        for i, (text, symbol) in enumerate(((tr('对话资料库'), "library"), (tr('会话记录'), "sessions"),
-                                          (tr('偏好设置'), "settings"))):
+        for i, text, symbol in ((0, tr('对话资料库'), "library"), (3, tr('每日对话'), "clock"),
+                                (1, tr('会话记录'), "sessions"), (2, tr('偏好设置'), "settings")):
             nav = button("  " + text, symbol, lambda checked=False, p=i: self.navigate(p))
             nav.setObjectName("Nav")
             nav.setCheckable(True)
@@ -499,6 +500,8 @@ class DesktopWindow(QMainWindow):
         main.addWidget(self.stack, 1)
         self.build_library()
         self.build_settings()
+        self.daily_page = DailyView(self)
+        self.stack.addWidget(self.daily_page)
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.setFixedHeight(3)
@@ -742,17 +745,20 @@ class DesktopWindow(QMainWindow):
     def navigate(self, page):
         self.current_page = page
         self.navigation.button(page).setChecked(True)
-        titles = (tr('对话资料库'), tr('会话记录'), tr('偏好设置'))
+        titles = (tr('对话资料库'), tr('会话记录'), tr('偏好设置'), tr('每日对话'))
         descriptions = (tr('所有 Agent 的工作记录，汇集于此。'), tr('按项目回顾对话，接续每一段工作。'),
-                        tr('调整归档方式，布置你的本地工作空间。'))
+                        tr('调整归档方式，布置你的本地工作空间。'), tr('选择日期，回顾当天与各个 Agent 的对话。'))
         self.page_title.setText(titles[page])
         self.page_description.setText(descriptions[page])
         self.breadcrumb.setText(tr('工作空间   /   ') + titles[page])
-        self.metrics.setVisible(page != 2)
-        self.stack.setCurrentIndex(1 if page == 2 else 0)
+        self.metrics.setVisible(page in (0, 1))
+        self.stack.setCurrentIndex(2 if page == 3 else 1 if page == 2 else 0)
         self.refresh_button.setVisible(page != 2)
         self.scan_button.setVisible(page != 2)
-        if page != 2:
+        if page == 3:
+            if not self.daily_page.loaded:
+                self.daily_page.reload()
+        elif page != 2:
             self.search.blockSignals(True)
             self.search.clear()
             self.search.blockSignals(False)
@@ -767,6 +773,10 @@ class DesktopWindow(QMainWindow):
         self.clear_detail()
 
     def focus_search(self):
+        if self.current_page == 3:
+            self.daily_page.search.setFocus()
+            self.daily_page.search.selectAll()
+            return
         if self.current_page == 2:
             self.navigate(0)
         self.search.setFocus()
@@ -809,6 +819,10 @@ class DesktopWindow(QMainWindow):
         return busy
 
     def refresh(self):
+        if self.current_page == 3:
+            self.daily_page.reload()
+            self.refresh_status()
+            return
         self.statusBar().showMessage(tr('正在刷新本地归档…'))
         self.run_job("files", lambda: list_exports(self.output_root, self._count_cache), self.files_loaded)
         if self.current_page == 1:
@@ -917,7 +931,7 @@ class DesktopWindow(QMainWindow):
                 if self.file_table.item(index.row(), 0)]
 
     def selection_changed(self):
-        if self.current_page == 2:
+        if self.current_page in (2, 3):
             return
         table = self.file_table if self.current_page == 0 else self.session_table
         rows = table.selectionModel().selectedRows()

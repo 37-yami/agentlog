@@ -206,13 +206,13 @@ cp agents.example.json agents.json   # 可选;按需编辑
 
 ```json
 {
-  "name": "codex",
+  "name": "custom-cli",
   "parser": "generic",
-  "globs": ["~/.codex/**/*.jsonl", "~/.config/codex/**/*.jsonl"]
+  "globs": ["~/.custom-cli/sessions/**/*.jsonl"]
 }
 ```
 
-`parser` 可以是 `codebuddy`、`pi`、`claude`、`opencode` 或 `generic`(最后一个是通用兜底解析器,适用于任何 `message/role/content` 结构的 JSONL,方便以后接入 codex、mimo 等新 agent)。
+`parser` 可以是 `codebuddy`、`pi`、`claude`、`opencode`、`codex` 或 `generic`(最后一个是通用兜底解析器,适用于 `message/role/content` 结构的 JSONL,方便接入 mimo、自定义 CLI 等新 agent)。
 
 > **opencode 说明**:新版本 opencode 把会话存进 SQLite 数据库(默认在
 > `~/.local/share/opencode/opencode.db`),而不是 JSONL 文件。`agentlog` 会直接
@@ -254,38 +254,139 @@ cp agents.example.json agents.json   # 可选;按需编辑
 
 清理动作记录在 `agentlog.log` 中(`[prune]` 前缀)。
 
-## 本地路由代理(实验性)
+## 本地桌面 Agent / IDE
 
-除了读取各 agent 自己的存储文件,agentlog 还内置了一个**本地 HTTP 代理**
-(随守护进程自动启动,监听 `127.0.0.1:8765`)。把 agent 的 API 端点指向它,
-每次请求的**提问与回答**会在请求发生时被直接捕获:
+后台扫描现在同时支持 WorkBuddy 和 Codex 的本地会话：
 
-```
-agent CLI ──(baseURL 指向 127.0.0.1:8765/<agent>)──> 本地代理
-                                                      ├─ 原样转发到真实 API
-                                                      └─ 记录 Q/A → capture/<agent>/<日期>.jsonl
-                                                           └─ 按项目合并导出(与其他来源相同)
-```
+| 软件 | 读取来源 | 支持情况 |
+|---|---|---|
+| WorkBuddy | `~/.workbuddy/projects/**/*.jsonl` | 自动采集问答；可用 `WORKBUDDY_HOME` 指定根目录 |
+| Codex CLI、桌面端、IDE 扩展 | `~/.codex/sessions`、`archived_sessions` | 共用 Codex 会话解析；可用 `CODEX_HOME` 指定根目录 |
+| TRAE | 检测本地 `ModularData/ai-agent/database.db` | 本机版本为非标准 / 可能加密的格式，暂不直接采集 |
+
+接入不需要修改这些软件的登录或模型配置。WorkBuddy 导出到 `agent_logs/workbuddy/`，
+Codex 导出到 `agent_logs/codex/`。Codex 会话元数据中有来源信息时，每日视图会显示
+例如 `Codex / vscode`。仅存在云端、未写入这些本地文件的对话无法自动读取。
+CLI 与 IDE 同步的同一 Codex 会话按会话 ID 去重，优先使用 CLI 副本，避免重复计数和导出；
+只在 IDE 中存在的独立会话仍保留。这个规则同时用于后台归档、会话列表和每日视图。
+
+TRAE 在每日视图中会明确提示当前存储暂不支持，不能将“检测到安装”视为“成功采集”。
+若某软件允许配置自定义 API，可选择使用下文的通用路由记录接入后的新对话。
+
+## 每日对话与导出
+
+打开 GUI 左侧的 **每日对话**，默认显示今天。可用日期选择器、前一天 / 后一天 / 今天
+切换日期，再展开 **Agent → 会话**，阅读当天的完整问答，也可以搜索项目和消息内容。
+标准库经典界面也提供“每日对话”标签页，支持手动输入 `YYYY-MM-DD`。
+
+- 按消息的实际时间归入北京时间（UTC+8）日期，不按文件修改时间或会话开始日期筛选。
+- 跨天会话只显示所选日期的消息；没有时间戳的消息不会猜测日期，会在读取提示中说明。
+- 同一天优先使用本地会话保留对话边界，没有本地消息的项目再使用代理记录，避免双份展示。
+- 支持导出全天、某个 Agent 或某段会话，格式为 Markdown、TXT、JSON。
+- 导出保留日期、Agent、项目、来源、提问和回答；不自动生成总结，也不导出推理或工具载荷。
+- 每日视图直接读取原始会话，即使某个短会话没有生成归档文件，也可以在这里回顾。
+
+命令行也可以查看和导出：
 
 ```bash
-python agentlog.py route   # 查看各 agent 的接入配置
+python agentlog.py daily
+python agentlog.py daily --date 2026-12-03 --agent codex
+python agentlog.py daily --date 2026-12-03 --output exports/daily/2026-12-03.md
+python agentlog.py daily --date 2026-12-03 -f json --output exports/daily/2026-12-03.json
 ```
 
-claude 的接入示例:`setx ANTHROPIC_BASE_URL http://127.0.0.1:8765/claude`
-(之后重启终端)。代理支持 Anthropic(`/v1/messages`)与 OpenAI 兼容
-(`/v1/chat/completions`)两种协议,流式与非流式均可,其余路径原样透传。
+更新代码后重启后台进程；已经打开的 GUI 需要退出后重新启动，才能看到新入口。
 
-特点与注意事项:
+## 本地路由代理
 
-- **同一对话自动合并**:capture 按 `(agent, 项目路径)` 聚合,跨天的对话
-  会并入同一个导出文件;
-- **互斥**:某项目一旦被 capture 覆盖,该 agent 在此项目的文件/数据库
-  抓取会自动抑制,不会双写;删除 `capture/` 里的对应数据即可回退;
-- **单点**:走代理的 agent 依赖守护进程存活。`status` 与 GUI 状态栏都会
-  显示代理健康状态;守护进程停止期间,被路由的 agent 将无法连接 API;
-- **项目路径来自 system prompt**:Claude Code 会稳定声明工作目录;对于
-  不声明路径的 agent(部分 opencode/codebuddy 配置),继续使用原生的
-  文件/数据库抓取更可靠(它们天然知道项目路径)。
+守护进程启动时会在 `127.0.0.1:8765` 启动 HTTP 反向代理。代理按 **API 协议**
+识别问答，支持任意 agent 名称，不需要为每个 CLI 编写解析器：
+
+| 协议 | 采集端点 | 传输方式 |
+|---|---|---|
+| Anthropic | `.../messages` | JSON / SSE |
+| OpenAI Chat Completions | `.../chat/completions` | JSON / SSE |
+| OpenAI Responses | `.../responses` | JSON / SSE |
+| Gemini | `...:generateContent`、`...:streamGenerateContent` | JSON / SSE |
+
+支持带自定义前缀、查询参数的 API 路径。请求正文、鉴权和响应字节原样转发；
+采集时排除工具调用和推理内容，保留没有 tools 的简短对话。失败的 HTTP 请求只转发，
+不记为问答。其他 HTTP 接口透传但不采集。暂不支持 WebSocket、私有协议或应用层加密，
+这些情况需要使用 HTTP/SSE 或原生日志采集。
+
+**安装仓库不会自动截获设备上所有 CLI 的请求。** 每个 CLI 至少要满足一个条件：
+已有可读取的本地会话日志，或可以把 API base URL 配成此代理。路由只能记录接入后的
+新请求；原生日志采集还能补录历史。
+
+```bash
+python agentlog.py route   # 查看接入说明
+python agentlog.py status  # 检查后台进程和代理
+```
+
+内置 `/claude` → Anthropic、`/codex` → OpenAI、`/gemini` → Google。其他提供商可使用：
+
+```text
+http://127.0.0.1:8765/<任意agent名>/<提供商主机>/<API路径>
+# Chat Completions base URL 示例：
+http://127.0.0.1:8765/my-cli/api.openai.com/v1
+```
+
+agent 名称使用字母、数字、`_` 和 `-`，也是导出文件夹名称。
+主机路由默认使用 HTTPS，`localhost` / `127.0.0.1` 使用 HTTP。
+
+### 串接已有网关
+
+可以串接已有的 Magpie 等 HTTP 网关。复制 `routes.example.json` 为 `routes.json`，
+填写实际网关地址，例如：
+
+```json
+{
+  "routes": {
+    "my-cli": {"upstream": "http://127.0.0.1:8045"},
+    "custom-cli": {"upstream": "https://relay.example.com/api"}
+  }
+}
+```
+
+`8045` 只是示例端口，请替换成网关的真实端口。然后把 CLI 的 base URL 设为
+`http://127.0.0.1:8765/my-cli/v1`，保留原有的鉴权和模型设置。
+`/my-cli/v1/responses` 会转到网关的 `/v1/responses`。
+`upstream` 的路径前缀会加到 API 路径前面，注意 `/v1` 只出现一次。
+命名路由优先于默认上游和主机路由，修改后下一次请求生效，无需重启，也不需要在
+`agents.json` 中注册。代理不转换模型或协议，上游需要支持 CLI 使用的协议。
+
+### Codex 与项目路径
+
+Codex 已有专用的原生日志解析器，读取 `session_meta`、`response_item` 和旧版
+`event_msg`，不需要修改 API 或登录配置。默认扫描 `~/.codex/sessions`、
+`~/.codex/archived_sessions`，支持 `CODEX_HOME` 自定义目录，也兼容
+`~/.config/codex/sessions`。GUI 和后台采集使用同一份 agent 注册配置。
+
+如果确实要让 Codex 走 API 代理，可以修改 `config.toml` 中**当前 provider** 的
+`base_url = "http://127.0.0.1:8765/codex/v1"`，使用 `wire_api = "responses"`，
+并设 `supports_websockets = false`。若原本使用自定义 provider / 网关，先在
+`routes.json` 中添加指向原上游的 `codex` 路由，保留原有鉴权配置。
+订阅登录或不能通过此 HTTP 代理的传输方式，建议直接使用原生日志采集。
+
+项目路径按以下顺序确定：
+
+1. 请求头 `X-Agentlog-Cwd`（非 ASCII 路径需 URL 编码）。
+2. 请求的 `cwd` / `metadata.cwd`，再尝试提示词中的 `<cwd>` 等目录声明。
+3. `routes.<agent>.cwd` 可选兜底值。
+4. 无法确定时归入 `(unknown)`。
+
+路由中的固定 `cwd` 只适合单项目使用。CLI 跨项目运行时，应每次请求携带实际目录，
+或直接使用原生日志。
+
+原始问答写到 `capture/<agent>/<YYYYMMDD>.jsonl`，下一轮扫描导出到
+`agent_logs/<agent>/`。capture 按 `(agent, 项目路径)` 跨天合并；覆盖到的项目会抑制
+同一 agent 的原生日志导出，删除对应 capture 数据即可恢复。
+接入代理的 CLI 需要守护进程持续运行；可用 `AGENTLOG_PROXY=0` 关闭代理，
+用 `AGENTLOG_PROXY_PORT` 修改端口。
+
+协议参考：[OpenAI 流式响应](https://developers.openai.com/api/docs/guides/streaming-responses)、
+[Codex provider 配置](https://developers.openai.com/codex/config-reference)、
+[Gemini generateContent](https://ai.google.dev/api/generate-content)。
 
 ## 文件说明
 
@@ -294,7 +395,7 @@ agentlog.py / agentlog_gui.py   # 薄入口(保持快捷方式/命令兼容)
 agentlog/                       # 核心包
   config.py                     # 路径/开关/可变运行选项(set_options)
   timeutil.py  extract.py       # 时间与路径工具 / 内容抽取与标题
-  parsers/                      # 各 agent 解析器(codebuddy/pi/claude/opencode/generic)
+  parsers/                      # 各 agent 解析器(codebuddy/pi/claude/opencode/codex/generic)
   opencode_db.py  capture.py    # opencode SQLite 摄取 / 本地代理捕获摄取
   export.py  daemon.py          # 渲染与导出 / 扫描编排与守护循环
   winapi.py  cli.py             # Windows/POSIX 平台集成 / 命令行

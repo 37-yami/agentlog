@@ -233,7 +233,7 @@ def stylesheet(opacity=.28, tokens=None):
     QPushButton#WindowClose { background: transparent; border: none; border-radius: 0; padding: 0; min-height: 0; }
     QPushButton#WindowClose:hover { background: rgba(190,40,65,160); }
     QPushButton#Swatch { min-height: 34px; padding: 2px 8px; border-radius: 7px; }
-    QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { background: @FIELD; border: 1px solid @BORDER;
+    QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit { background: @FIELD; border: 1px solid @BORDER;
         border-radius: 7px; padding: 8px 11px; min-height: 19px; selection-background-color: @SELECTED; }
     QLineEdit:focus, QComboBox:focus { border-color: @ACCENT; }
     QComboBox { padding-right: 28px; }
@@ -245,6 +245,14 @@ def stylesheet(opacity=.28, tokens=None):
     QTableWidget::item { padding: 10px 12px; border: none; border-bottom: 1px solid @BORDER; }
     QTableWidget::item:hover { background: @HOVER; }
     QTableWidget::item:selected { background: @SELECTED; }
+    QTreeWidget { background: @READING; color: @TEXT; border: 1px solid @BORDER;
+        border-radius: 8px; selection-background-color: @SELECTED; selection-color: @TEXT; outline: 0; }
+    QTreeWidget::item { padding: 10px 5px; border-bottom: 1px solid @BORDER; }
+    QTreeWidget::item:hover { background: @HOVER; }
+    QTreeWidget::item:selected { background: @SELECTED; }
+    QCalendarWidget QWidget { background: @POPUP; color: @TEXT; }
+    QCalendarWidget QAbstractItemView { background: @POPUP; color: @TEXT;
+        selection-background-color: @ACCENT; selection-color: @ONACCENT; }
     QHeaderView { background: transparent; }
     QHeaderView::section { background: @READING; color: @MUTED; font-size: 12px;
         border: none; padding: 12px; border-bottom: 1px solid @BORDER; }

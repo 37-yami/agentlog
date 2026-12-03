@@ -383,6 +383,9 @@ class AgentLogGUI:
         session_tab = ttk.Frame(self.notebook)
         self.notebook.add(file_tab, text="  文件列表  ")
         self.notebook.add(session_tab, text="  会话列表  ")
+        from .daily_classic import ClassicDailyView
+        self.daily_page = ClassicDailyView(self.notebook)
+        self.notebook.add(self.daily_page, text="  每日对话  ")
 
         options = ttk.Frame(file_tab, padding=(10, 10))
         options.pack(fill="x")
@@ -506,6 +509,9 @@ class AgentLogGUI:
         tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
 
     def _focus_search(self, event=None):
+        if self.notebook.index("current") == 2:
+            self.daily_page.entry.focus_set()
+            return "break"
         entry = self.search_entry if self.notebook.index("current") == 0 else self.sess_search_entry
         entry.focus_set()
         entry.selection_range(0, "end")
@@ -523,8 +529,12 @@ class AgentLogGUI:
     def _on_tab_changed(self, event=None):
         if self.notebook.index("current") == 1:
             self._refresh_sessions()
+        elif self.notebook.index("current") == 2:
+            self.daily_page.reload()
 
     def refresh_all(self):
+        if self.notebook.index("current") == 2:
+            self.daily_page.reload()
         self.refresh_exports()
         self._refresh_sessions(force=True)
         self.refresh_status()

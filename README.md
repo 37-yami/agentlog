@@ -232,15 +232,15 @@ Each entry:
 
 ```json
 {
-  "name": "codex",
+  "name": "custom-cli",
   "parser": "generic",
-  "globs": ["~/.codex/**/*.jsonl", "~/.config/codex/**/*.jsonl"]
+  "globs": ["~/.custom-cli/sessions/**/*.jsonl"]
 }
 ```
 
-`parser` is one of `codebuddy`, `pi`, `claude`, `opencode`, or `generic`
+`parser` is one of `codebuddy`, `pi`, `claude`, `opencode`, `codex`, or `generic`
 (the last is a best-effort fallback for any `message/role/content` JSONL, e.g.
-future agents like codex or mimo).
+future agents like mimo or custom CLIs).
 
 > **opencode note**: recent opencode versions store sessions in a SQLite
 > database (default `~/.local/share/opencode/opencode.db`) instead of JSONL.
@@ -287,41 +287,149 @@ variables):
 
 Prunes are logged in `agentlog.log` with a `[prune]` prefix.
 
-## Local routing proxy (experimental)
+## Desktop agents and IDEs
 
-Besides reading each agent's own storage, agentlog ships a **local HTTP proxy**
-(started automatically with the daemon on `127.0.0.1:8765`). Point an agent's
-API endpoint at it and every question/answer pair is captured at request time:
+WorkBuddy's local `~/.workbuddy/projects/**/*.jsonl` transcripts are now scanned
+automatically into `agent_logs/workbuddy/`; set `WORKBUDDY_HOME` for a custom root.
+Codex CLI, desktop and IDE extension sessions use the existing Codex rollout
+reader under `~/.codex/sessions` and `archived_sessions` (`CODEX_HOME` supported).
+The daily view shows the Codex source, such as `vscode`, when metadata provides it.
+Mirrored Codex rollouts are deduplicated by session ID, preferring the CLI copy
+even if an IDE copy is newer. IDE-only sessions remain included. This applies to
+archives, session lists and the daily view.
+Cloud-only conversations that are not saved to these files cannot be read.
 
-```
-agent CLI ──(baseURL -> 127.0.0.1:8765/<agent>)──> local proxy
-                                                   ├─ forwarded unchanged to the real API
-                                                   └─ Q/A captured -> capture/<agent>/<date>.jsonl
-                                                        └─ merged per project like every other source
-```
+TRAE's local store is detected, but the version on this machine uses a nonstandard,
+possibly encrypted database format. It is explicitly shown as unsupported;
+installation detection does not imply successful chat capture. If an app supports
+a custom API endpoint, the general proxy below can record future requests.
+
+## Daily conversations and export
+
+Open **Daily conversations** in the GUI sidebar. It defaults to today, with a
+calendar, previous/next day and Today controls. Expand **agent -> conversation**
+to read complete messages for that day, and search project names or message text.
+The standard-library classic GUI has the same feature in its Daily conversations
+tab, using a `YYYY-MM-DD` date field.
+
+- Dates use actual message timestamps in Beijing time (UTC+8), never file mtime
+  or the conversation's start date. Cross-day chats show only that day's messages.
+- Undated messages are omitted with a read warning; dates are never guessed.
+- Native conversations take precedence for that project/day; proxy capture fills
+  projects without native messages, avoiding duplicate views of the same chat.
+- Export the whole day, one agent, or one conversation as Markdown, TXT or JSON.
+  Exports include project/source metadata and user/assistant text, without
+  reasoning or tool payloads. No automatic summary is generated.
+- Original sources are read directly, including short sessions without exports.
 
 ```bash
-python agentlog.py route   # per-agent routing instructions
+python agentlog.py daily
+python agentlog.py daily --date 2026-12-03 --agent codex
+python agentlog.py daily --date 2026-12-03 --output exports/daily/2026-12-03.md
+python agentlog.py daily --date 2026-12-03 -f json --output exports/daily/2026-12-03.json
 ```
 
-Claude example: `setx ANTHROPIC_BASE_URL http://127.0.0.1:8765/claude`
-(restart the terminal afterwards). Anthropic (`/v1/messages`) and
-OpenAI-compatible (`/v1/chat/completions`) protocols are understood, streamed
-or buffered; everything else is forwarded untouched.
+Restart the daemon after updating. Exit and reopen an existing GUI to load the
+new navigation entry.
 
-Notes:
+## Local routing proxy
 
-- **Merged conversations**: capture is aggregated per `(agent, project)`;
-  turns from different days land in the same export file.
-- **Mutual exclusion**: once a project is covered by capture, the file/db
-  scrape for that agent+project is suppressed automatically (no double
-  writes). Delete the matching `capture/` data to fall back.
-- **Single point of failure**: routed agents need the daemon alive. `status`
-  and the GUI status bar show proxy health; while agentlog is stopped,
-  routed agents cannot reach their API.
-- **Project path comes from the system prompt**: Claude Code states it
-  reliably; for agents that don't, keep using the native file/db scrape
-  (it knows the project natively).
+The daemon starts a local HTTP reverse proxy on `127.0.0.1:8765`. It supports
+**any agent name**, without registering a parser, when the CLI can use a custom
+API base URL and one of these protocols:
+
+| Protocol | Recorded endpoints | Transport |
+|---|---|---|
+| Anthropic | `.../messages` | JSON / SSE |
+| OpenAI Chat Completions | `.../chat/completions` | JSON / SSE |
+| OpenAI Responses | `.../responses` | JSON / SSE |
+| Gemini | `...:generateContent`, `...:streamGenerateContent` | JSON / SSE |
+
+API paths may have provider-specific prefixes and query strings. Request bodies,
+authentication and response bytes pass through; recording excludes tool payloads
+and reasoning. Short conversations without tools are kept. Failed HTTP calls are
+forwarded without being recorded as conversation turns. Other HTTP endpoints are
+forwarded without capture. WebSocket, proprietary and encrypted application
+protocols are not supported; use HTTP/SSE or native transcript ingestion instead.
+
+Installing agentlog does **not** intercept every CLI on the device. Each CLI needs
+either a supported local transcript source or an API base URL pointing here.
+Routing only captures future requests; native ingestion can also recover history.
+
+```bash
+python agentlog.py route   # connection instructions
+python agentlog.py status  # daemon and proxy availability
+```
+
+Built-in defaults include `/claude` -> Anthropic, `/codex` -> OpenAI and `/gemini`
+-> Google. For other providers use:
+
+```text
+http://127.0.0.1:8765/<any-agent>/<provider-host>/<API path>
+# Example Chat Completions base URL:
+http://127.0.0.1:8765/my-cli/api.openai.com/v1
+```
+
+Names use letters, digits, `_` and `-`. The agent name becomes the output folder.
+Explicit host routes use HTTPS, except `localhost` / `127.0.0.1` which use HTTP.
+
+### Reuse an existing gateway
+
+To chain through an existing router such as Magpie, copy `routes.example.json`
+to `routes.json` and enter the gateway's actual HTTP address. For example:
+
+```json
+{
+  "routes": {
+    "my-cli": {"upstream": "http://127.0.0.1:8045"},
+    "custom-cli": {"upstream": "https://relay.example.com/api"}
+  }
+}
+```
+
+`8045` is only an example; use your gateway's port. Point the CLI at
+`http://127.0.0.1:8765/my-cli/v1`, retaining its existing credentials and model.
+A request to `/my-cli/v1/responses` then goes to the gateway's `/v1/responses`.
+The upstream prefix is prepended to the API path; include `/v1` only once.
+Named routes take precedence over default/explicit host routes, apply on the
+next request, and do not require entries in `agents.json`. No model or protocol
+conversion is performed; the upstream must understand the client's protocol.
+
+### Codex and project attribution
+
+Codex is now supported natively: agentlog reads `session_meta`, `response_item`
+and older `event_msg` rollouts under `$CODEX_HOME/sessions` and
+`$CODEX_HOME/archived_sessions` (default `~/.codex`). No routing or authentication
+changes are needed. `~/.config/codex/sessions` is also searched. The daemon and
+GUI both discover agents through the same `agents.json` registry.
+
+For optional Codex API routing, edit the **existing provider** in `config.toml`
+to use `base_url = "http://127.0.0.1:8765/codex/v1"`, keep
+`wire_api = "responses"`, and set `supports_websockets = false`. If using a custom
+provider/gateway, configure a `codex` named route to its original upstream first.
+Keep the existing authentication; native logging is preferable for subscription
+sessions and transports that cannot use this HTTP proxy.
+
+The project path is resolved in this order:
+
+1. `X-Agentlog-Cwd` HTTP header (URL-encode non-ASCII paths).
+2. Request `cwd` / `metadata.cwd`, then prompt path declarations such as `<cwd>`.
+3. Optional `routes.<agent>.cwd` fallback.
+4. `(unknown)` when the client supplies no path.
+
+A route's fixed `cwd` is suitable for a single project only. Clients used across
+projects should send the current directory per request or use native transcripts.
+
+Captured turns are stored in `capture/<agent>/<YYYYMMDD>.jsonl`, then exported
+under `agent_logs/<agent>/` on the next scan. Capture aggregates by `(agent, cwd)`
+across days. For projects covered by capture, native exports are suppressed;
+remove the corresponding capture data to resume native ingestion. The daemon
+must stay running while a CLI uses its proxy. Set `AGENTLOG_PROXY=0` to disable
+it, or `AGENTLOG_PROXY_PORT` to change the port.
+
+Protocol references: [OpenAI streaming](https://developers.openai.com/api/docs/guides/streaming-responses),
+[Codex provider configuration](https://developers.openai.com/codex/config-reference),
+[Gemini generateContent](https://ai.google.dev/api/generate-content).
 
 ## Files
 
@@ -330,7 +438,7 @@ agentlog.py / agentlog_gui.py   # thin entry points (shortcuts/commands unchange
 agentlog/                       # core package
   config.py                     # paths, toggles, mutable run options (set_options)
   timeutil.py  extract.py       # time/path helpers, content extraction & titles
-  parsers/                      # per-agent parsers (codebuddy/pi/claude/opencode/generic)
+  parsers/                      # per-agent parsers (codebuddy/pi/claude/opencode/codex/generic)
   opencode_db.py  capture.py    # opencode SQLite ingestion, proxy capture ingestion
   export.py  daemon.py          # rendering/exports, scan orchestration & watch loop
   winapi.py  cli.py             # Windows/POSIX integration, command line

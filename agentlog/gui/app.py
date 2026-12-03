@@ -20,6 +20,7 @@ from tkinter import ttk, messagebox, filedialog
 
 import agentlog as core  # reuse cmd_*/scan_once/paths
 from agentlog import config
+from agentlog.clients import export_client
 from agentlog.gui import theme
 from agentlog.gui.sessions import collect_sessions
 from agentlog.gui.tray import build_tray
@@ -445,7 +446,7 @@ class AgentLogGUI:
                                  displaycolumns=("agent", "msgs", "mtime"),
                                  show="tree headings", selectmode="extended", height=8)
         for col, label, width, minimum, stretch in (
-                ("#0", "对话文件", 440, 250, True), ("agent", "Agent", 100, 80, False),
+                ("#0", "对话文件", 440, 250, True), ("agent", "Agent", 165, 130, False),
                 ("file", "文件", 190, 100, True), ("msgs", "消息数", 75, 60, False),
                 ("mtime", "更新时间 ↓", 165, 145, False)):
             self.tree.heading(col, text=label, command=lambda c=col: self._sort_tree(c))
@@ -480,7 +481,7 @@ class AgentLogGUI:
         self.session_tree = ttk.Treeview(session_body, columns=cols, show="headings", height=8)
         for col, label, width in zip(cols,
                 ("Agent", "项目路径", "标题", "Session ID", "开始时间", "最后更新 ↓", "消息数"),
-                (85, 180, 220, 100, 160, 160, 75)):
+                (165, 180, 220, 100, 160, 160, 75)):
             self.session_tree.heading(col, text=label, command=lambda c=col: self._sort_session_tree(c))
             self.session_tree.column(col, width=width, minwidth=width, stretch=col in ("project", "title"))
         self._sess_sort_col, self._sess_sort_reverse = "update_time", True
@@ -1011,6 +1012,7 @@ class AgentLogGUI:
 
         # Apply filters
         for agent, fn, full, has_thinking, mtime in all_items:
+            display_agent = (export_client(full) or agent) if agent == "codex" else agent
             # Agent filter
             if sel_agent != "全部" and agent != sel_agent:
                 continue
@@ -1028,7 +1030,7 @@ class AgentLogGUI:
 
             # Search filter
             if search_key:
-                if search_key not in fn.lower() and search_key not in agent.lower():
+                if search_key not in fn.lower() and search_key not in display_agent.lower():
                     continue
 
             # Display name with thinking marker
@@ -1045,7 +1047,7 @@ class AgentLogGUI:
             nmsgs = self._read_msg_count(full, fn, mtime)
 
             item = self.tree.insert("", "end", text=display_fn,
-                                    values=(agent, fn, nmsgs, mtime_str), tags=(full,))
+                                    values=(display_agent, fn, nmsgs, mtime_str), tags=(full,))
             if full in selected_paths:
                 self.tree.selection_add(item)
 
@@ -1093,15 +1095,17 @@ class AgentLogGUI:
         sessions = [row for row in all_sessions
                     if (sel_agent == "全部" or row[0] == sel_agent)
                     and (not search_key or any(search_key in str(row[i]).lower()
-                                               for i in (0, 1, 2, 3, 7)))]
+                                               for i in (0, 1, 2, 3, 7))
+                         or search_key in getattr(row, "agent_label", row[0]).lower())]
 
-        for (agent, project, conv_title, sid_short, start_time, update_time,
-             msg_count, full_sid, directory) in sessions:
+        for row in sessions:
+            (agent, project, conv_title, sid_short, start_time, update_time,
+             msg_count, full_sid, directory) = row
             self.session_tree.insert(
                 "", "end",
-                values=(agent, project, conv_title or "", sid_short,
+                values=(getattr(row, "agent_label", agent), project, conv_title or "", sid_short,
                         start_time, update_time, msg_count),
-                tags=(full_sid, directory, conv_title or ""))
+                tags=(full_sid, directory, conv_title or "", agent))
         self._apply_session_sort()
         if sessions:
             self.session_empty.place_forget()
@@ -1165,7 +1169,7 @@ class AgentLogGUI:
         if not values or not tags:
             return
 
-        agent = values[0]  # Agent name
+        agent = tags[3] if len(tags) > 3 else values[0]  # storage family, not display label
         sid, cwd, conv_title = tags[0], tags[1], (tags[2] if len(tags) > 2 else "")
         if not cwd:
             return

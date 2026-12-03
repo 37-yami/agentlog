@@ -290,10 +290,14 @@ python agentlog.py prune --dry-run   # 只查看数量和保留原因，不删�
 | TRAE | 检测本地 `ModularData/ai-agent/database.db` | 本机版本为非标准 / 可能加密的格式，暂不直接采集 |
 
 接入不需要修改这些软件的登录或模型配置。WorkBuddy 导出到 `agent_logs/workbuddy/`，
-Codex 导出到 `agent_logs/codex/`。Codex 会话元数据中有来源信息时，每日视图会显示
-例如 `Codex / vscode`。仅存在云端、未写入这些本地文件的对话无法自动读取。
-CLI 与 IDE 同步的同一 Codex 会话按会话 ID 去重，优先使用 CLI 副本，避免重复计数和导出；
-只在 IDE 中存在的独立会话仍保留。这个规则同时用于后台归档、会话列表和每日视图。
+Codex 导出到 `agent_logs/codex/`。对话资料库、会话记录的筛选仍统一选择 `codex`，
+Agent 列区分显示 `Codex CLI`、`Codex IDE`；两份副本都贡献独有消息时显示 `Codex CLI + IDE`。
+归档另外保存 `Client` 字段，Agent 和存储目录仍为 `codex`。CodeBuddy 与 WorkBuddy 保持独立。
+来源优先依据会话元数据，例如 `source: vscode` 表示 IDE，即使后端名称是 `codex-tui`；
+来源未知时保留 `codex`，不猜测。仅存在云端、未写入这些本地文件的对话无法自动读取。
+CLI 与 IDE 同步的同一 Codex 会话按会话 ID 去重，重复或冲突的消息以 CLI 为准，
+IDE 独有的后续对话仍保留。这个规则同时用于后台归档、会话列表和每日视图。
+来源标签说明会话文件的来源；共用同一文件时，无法据此准确判断每条消息当时使用的界面。
 
 TRAE 在每日视图中会明确提示当前存储暂不支持，不能将“检测到安装”视为“成功采集”。
 若某软件允许配置自定义 API，可选择使用下文的通用路由记录接入后的新对话。

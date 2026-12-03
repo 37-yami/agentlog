@@ -321,10 +321,16 @@ WorkBuddy's local `~/.workbuddy/projects/**/*.jsonl` transcripts are now scanned
 automatically into `agent_logs/workbuddy/`; set `WORKBUDDY_HOME` for a custom root.
 Codex CLI, desktop and IDE extension sessions use the existing Codex rollout
 reader under `~/.codex/sessions` and `archived_sessions` (`CODEX_HOME` supported).
-The daily view shows the Codex source, such as `vscode`, when metadata provides it.
-Mirrored Codex rollouts are deduplicated by session ID, preferring the CLI copy
-even if an IDE copy is newer. IDE-only sessions remain included. This applies to
-archives, session lists and the daily view.
+The library and session filters keep a single `codex` option; their Agent column
+shows `Codex CLI`, `Codex IDE`, or `Codex CLI + IDE` for merged copies with unique
+content from both. The archive stores this separately as `Client`, keeping the
+`codex` folder and Agent family unchanged. CodeBuddy and WorkBuddy stay separate.
+Explicit IDE metadata such as `source: vscode` takes precedence over the shared
+`codex-tui` backend name. Unknown origins remain `codex` rather than being guessed.
+Mirrored Codex rollouts are deduplicated by session ID: CLI content wins for
+repeated/conflicting messages, while unique IDE continuations remain included.
+This applies to archives, session lists and the daily view. Source labels describe
+the rollout's origin, not which frontend sent each message in a shared file.
 Cloud-only conversations that are not saved to these files cannot be read.
 
 TRAE's local store is detected, but the version on this machine uses a nonstandard,

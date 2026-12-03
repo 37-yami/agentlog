@@ -165,7 +165,8 @@ class AgentDelegate(QStyledItemDelegate):
         tokens = widget_tokens(self.parent())
         colors = COLORS if tokens["dark"] else {"claude": "#7c421d", "opencode": "#20584c",
                                                  "pi": "#59428c", "codebuddy": "#665a14"}
-        color = QColor(colors.get(text.lower(), tokens["muted"]))
+        family = "codex" if text.lower().startswith("codex") else text.lower()
+        color = QColor(colors.get(family, tokens["muted"]))
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRect(option.rect.x() + 8, option.rect.center().y() - 12,

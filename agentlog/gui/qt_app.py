@@ -595,13 +595,13 @@ class DesktopWindow(QMainWindow):
         self.file_table.setItemDelegateForColumn(0, TitleDelegate(self.file_table))
         self.file_table.setItemDelegateForColumn(1, AgentDelegate(self.file_table))
         self.file_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for col, width in ((1, 108), (2, 72), (3, 68), (4, 155)):
+        for col, width in ((1, 168), (2, 72), (3, 68), (4, 155)):
             self.file_table.setColumnWidth(col, width)
         self.session_table = Table([tr('会话标题'), "Agent", tr('消息'), tr('最后更新')])
         self.session_table.setItemDelegateForColumn(0, TitleDelegate(self.session_table))
         self.session_table.setItemDelegateForColumn(1, AgentDelegate(self.session_table))
         self.session_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for col, width in ((1, 108), (2, 68), (3, 155)):
+        for col, width in ((1, 168), (2, 68), (3, 155)):
             self.session_table.setColumnWidth(col, width)
         self.session_table.setSelectionMode(Table.SelectionMode.SingleSelection)
         for table in (self.file_table, self.session_table):
@@ -883,7 +883,7 @@ class DesktopWindow(QMainWindow):
             title.setData(Qt.ItemDataRole.UserRole + 1, tr('含思考内容  ·  ') + item.name if item.thinking else item.name)
             title.setToolTip(item.path)
             table.setItem(row, 0, title)
-            table.setItem(row, 1, QTableWidgetItem(item.agent))
+            table.setItem(row, 1, QTableWidgetItem(item.agent_label))
             table.setItem(row, 2, QTableWidgetItem(item.extension.upper()))
             table.setItem(row, 3, NumberItem(item.messages, str(item.messages) if item.messages >= 0 else "—"))
             table.setItem(row, 4, NumberItem(item.modified, item.modified_text))
@@ -904,7 +904,8 @@ class DesktopWindow(QMainWindow):
         query = self.search.text().strip().casefold()
         agent = self.agent_filter.currentText()
         rows = [row for row in self.sessions if (agent == tr('全部 Agent') or row[0] == agent)
-                and (not query or any(query in str(row[i]).casefold() for i in (0, 1, 2, 3, 7)))]
+                and (not query or any(query in str(row[i]).casefold() for i in (0, 1, 2, 3, 7))
+                     or query in getattr(row, "agent_label", row[0]).casefold())]
         table = self.session_table
         table.blockSignals(True)
         table.setSortingEnabled(False)
@@ -915,7 +916,7 @@ class DesktopWindow(QMainWindow):
             title.setData(Qt.ItemDataRole.UserRole + 1, row[1])
             title.setToolTip(row[1] + "\n" + row[7])
             table.setItem(i, 0, title)
-            table.setItem(i, 1, QTableWidgetItem(row[0]))
+            table.setItem(i, 1, QTableWidgetItem(getattr(row, "agent_label", row[0])))
             table.setItem(i, 2, NumberItem(row[6]))
             table.setItem(i, 3, QTableWidgetItem(row[5]))
         table.setSortingEnabled(True)
@@ -948,12 +949,12 @@ class DesktopWindow(QMainWindow):
             self.detail_badge.setText(item.extension.upper())
             self.detail_title.setText(item.title)
             size = f"{item.size / 1024:.1f} KB" if item.size < 1024 * 1024 else f"{item.size / 1024 / 1024:.1f} MB"
-            self.detail_meta.setText(f"Agent       {item.agent}{tr('\n消息数     ')}{item.messages if item.messages >= 0 else tr('未知')}{tr('\n文件大小  ')}{size}{tr('\n更新时间  ')}{item.modified_text}{tr('\n思考内容  ')}{tr('包含') if item.thinking else tr('不包含')}")
+            self.detail_meta.setText(f"Agent       {item.agent_label}{tr('\n消息数     ')}{item.messages if item.messages >= 0 else tr('未知')}{tr('\n文件大小  ')}{size}{tr('\n更新时间  ')}{item.modified_text}{tr('\n思考内容  ')}{tr('包含') if item.thinking else tr('不包含')}")
             self.preview.setPlainText(read_preview(item.path))
         else:
             self.detail_badge.setText(item[0])
             self.detail_title.setText(item[2] or tr('未命名会话'))
-            self.detail_meta.setText(f"{tr('消息数     ')}{item[6]}{tr('\n开始时间  ')}{item[4]}{tr('\n最后更新  ')}{item[5]}{tr('\n\n项目\n')}{item[1]}")
+            self.detail_meta.setText(f"Agent       {getattr(item, 'agent_label', item[0])}\n{tr('消息数     ')}{item[6]}{tr('\n开始时间  ')}{item[4]}{tr('\n最后更新  ')}{item[5]}{tr('\n\n项目\n')}{item[1]}")
             self.preview.setPlainText(f"Session ID\n{item[7]}{tr('\n\n项目路径\n')}{item[8]}")
         self.open_button.setEnabled(True)
 

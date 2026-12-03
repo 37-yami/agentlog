@@ -148,6 +148,48 @@ class TestDailyGUI(unittest.TestCase):
             self.assertIn("recent=3", preview.toPlainText())
             self.window.log_dialog.close()
 
+    def test_library_and_sessions_filter_by_codex_but_display_client(self):
+        from agentlog.export import render
+        from agentlog.gui.desktop_data import list_exports
+        from agentlog.gui.sessions import Session
+        labels = ("Codex CLI", "Codex IDE", "Codex CLI + IDE")
+        folder = Path(self.tmp.name) / "codex"
+        folder.mkdir()
+        messages = [(parse_ts("2026-12-03T01:00:00Z"), "user", "question", "")]
+        for i, label in enumerate(labels):
+            (folder / (str(i) + ".md")).write_text(
+                render("codex", "E:/p", str(i), None, messages,
+                       output_format="md", client=label), encoding="utf-8")
+        self.window.files_loaded(list_exports(self.tmp.name))
+        combo = self.window.agent_filter
+        self.assertEqual([combo.itemText(i) for i in range(1, combo.count())], ["codex"])
+        combo.setCurrentText("codex")
+        table = self.window.file_table
+        self.assertEqual({table.item(i, 1).text() for i in range(table.rowCount())}, set(labels))
+        table.selectRow(0)
+        self.assertIn(table.item(0, 1).text(), self.window.detail_meta.text())
+
+        self.window.navigate(1)
+        sessions = [Session(("codex", "E:/p", "task", str(i), "2026-12-03 09:00:00",
+                             "2026-12-03 09:00:00", 1, str(i), "E:/p"), client=label)
+                    for i, label in enumerate(labels)]
+        # Other agent families remain separate filter options and labels.
+        sessions.extend((agent, "E:/p", "task", agent, "", "", 1, agent, "E:/p")
+                        for agent in ("codebuddy", "workbuddy"))
+        self.window.sessions_loaded((sessions, ["codebuddy", "codex", "workbuddy"]))
+        self.assertEqual([combo.itemText(i) for i in range(1, combo.count())],
+                         ["codebuddy", "codex", "workbuddy"])
+        combo.setCurrentText("codex")
+        table = self.window.session_table
+        self.assertEqual({table.item(i, 1).text() for i in range(table.rowCount())}, set(labels))
+        table.selectRow(0)
+        self.assertEqual(self.window.detail_badge.text(), "codex")
+        self.assertIn(table.item(0, 1).text(), self.window.detail_meta.text())
+        self.window.search.setText("Codex IDE")
+        self.window.render_current()  # Production search is debounced by a timer.
+        self.assertEqual(table.rowCount(), 1)
+        self.assertEqual(table.item(0, 1).text(), "Codex IDE")
+
 
 if __name__ == "__main__":
     unittest.main()

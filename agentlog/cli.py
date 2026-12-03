@@ -312,38 +312,39 @@ def cmd_prune(min_messages=None, hours=None):
 
 
 def cmd_route():
-    """Print per-agent configuration to route API traffic through the
-    local proxy. Routed agents are captured at request time; their legacy
-    file/database scrape is suppressed per project."""
-    print("Point each agent's API endpoint at the local proxy (runs inside the")
-    print("agentlog daemon). Turns are captured at request time into")
-    print("capture/<agent>/<YYYYMMDD>.jsonl and exported per project as usual.")
+    """Show protocol-based routing for any CLI, with optional gateway chaining."""
+    base = "http://127.0.0.1:%d" % PROXY_PORT
+    print("agentlog records local transcripts automatically for configured agents.")
+    print("Codex rollouts are supported natively; no API routing is needed.")
+    print("For other CLIs, point their API base URL at this local proxy:")
     print()
-    print("claude    setx ANTHROPIC_BASE_URL http://127.0.0.1:%d/claude" % PROXY_PORT)
-    print("          (custom relay: append /<relay-host>, e.g. .../claude/relay.example.com)")
-    print("          then restart the terminal so the variable takes effect")
+    print("  Claude:     ANTHROPIC_BASE_URL=" + base + "/claude")
+    print("  Codex:      provider base_url=" + base + "/codex/v1")
+    print("              wire_api=responses, supports_websockets=false (HTTP/SSE)")
+    print("  Chat API:   " + base + "/<any-agent>/<provider-host>/v1")
+    print("  Gemini API: " + base + "/gemini (preserve the client's API version path)")
     print()
-    print("opencode  in ~/.config/opencode/opencode.json set the provider baseURL to")
-    print("          http://127.0.0.1:%d/opencode/<provider-host>" % PROXY_PORT)
-    print("          e.g. .../opencode/api.deepseek.com for deepseek")
+    print("Names are unrestricted: letters, digits, _ and -. No parser registration")
+    print("is needed for routed agents. Protocols are detected from the API path:")
+    print("  Anthropic messages, OpenAI chat/completions, OpenAI responses,")
+    print("  Gemini generateContent / streamGenerateContent (JSON or SSE).")
+    print("Other HTTP paths pass through without conversation capture.")
     print()
-    print("codebuddy point its endpoint/base-url config to")
-    print("          http://127.0.0.1:%d/codebuddy/<endpoint-host>" % PROXY_PORT)
+    print("For an existing gateway (including Magpie), copy routes.example.json to")
+    print("routes.json, set routes.<agent>.upstream to its http(s) origin/prefix,")
+    print("then use " + base + "/<agent>/<API path> in the CLI.")
+    print("The request path is appended to the upstream prefix; include /v1 once.")
+    print("Changes to routes.json apply on the next request. Auth stays in the CLI.")
     print()
-    print("The proxy understands Anthropic (/v1/messages) and OpenAI-compatible")
-    print("(/v1/chat/completions) protocols; other paths are forwarded untouched.")
+    print("Project path: X-Agentlog-Cwd header (URL-encode non-ASCII), request cwd /")
+    print("metadata.cwd / prompt <cwd>, or routes.<agent>.cwd as a fallback.")
+    print("Without a path, exports use unknown. Do not hardcode cwd for a CLI used")
+    print("across multiple projects; native transcript capture is more reliable.")
     print()
-    print("Notes:")
-    print("- IMPORTANT: a routed agent needs the daemon (and its proxy) alive.")
-    print("  If agentlog is stopped, routed agents cannot reach their API.")
-    print("  Check with: python agentlog.py status  (proxy line).")
-    print("- The project path comes from the agent's system prompt. Claude Code")
-    print("  states it reliably. opencode/codebuddy may not - for those the")
-    print("  legacy database/JSONL scrape (which knows the project natively)")
-    print("  is the better capture channel and needs no routing at all.")
-    print("- Unrouting an agent (removing the baseURL) and deleting capture/ is")
-    print("  enough to fall back to the scrape everywhere.")
-    print("- Set AGENTLOG_PROXY=0 to disable the proxy thread.")
+    print("The daemon must be running: python agentlog.py status")
+    print("Installation alone does not intercept unrelated CLI network traffic.")
+    print("WebSocket and proprietary/encrypted protocols are not supported.")
+    print("Set AGENTLOG_PROXY=0 to disable the proxy thread.")
 
 
 def main():
@@ -353,8 +354,11 @@ def main():
                     choices=["run", "once", "start", "stop",
                              "status", "install", "uninstall",
                              "gui-shortcut", "build-icon", "route",
-                             "prune"])
+                             "prune", "daily"])
     ap.add_argument("path", nargs="?", default="")
+    ap.add_argument("--date", help="daily: Beijing calendar date (YYYY-MM-DD; default: today)")
+    ap.add_argument("--agent", help="daily: show only this agent")
+    ap.add_argument("--output", help="daily: export to a file instead of printing")
     ap.add_argument("-t", "--include-thinking", action="store_true",
                     help="Include thinking/reasoning content in output")
     ap.add_argument("-f", "--format", nargs="+", choices=["txt", "md", "json"],
@@ -402,3 +406,18 @@ def main():
         cmd_route()
     elif args.action == "prune":
         cmd_prune(min_messages=args.min_messages, hours=args.hours)
+    elif args.action == "daily":
+        from .daily import collect_day, export_day, render_day
+        if len(args.format) != 1:
+            ap.error("daily: choose one output format")
+        try:
+            report = collect_day(args.date, args.agent)
+        except ValueError:
+            ap.error("daily: --date must be YYYY-MM-DD")
+        if args.output:
+            try:
+                print(export_day(report, args.output, args.format[0]))
+            except OSError as exc:
+                ap.exit(1, "daily export failed: " + str(exc) + "\n")
+        else:
+            print(render_day(report, args.format[0]))

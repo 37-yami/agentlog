@@ -19,6 +19,11 @@ class TestParseTs(unittest.TestCase):
     def test_iso_naive_treated_as_utc(self):
         self.assertEqual(parse_ts("2026-10-12T08:53:01").hour, 16)
 
+    def test_iso_offset_does_not_apply_beijing_twice(self):
+        self.assertEqual(parse_ts("2026-12-03T00:15:00+08:00"),
+                         parse_ts("2026-12-02T16:15:00Z"))
+        self.assertEqual(parse_ts("2026-12-03T00:15:00+08:00").day, 3)
+
     def test_garbage(self):
         self.assertIsNone(parse_ts("not a time"))
         self.assertIsNone(parse_ts(""))

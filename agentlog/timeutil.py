@@ -30,7 +30,7 @@ def parse_ts(v):
                 return None
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt + BJ
+        return dt.astimezone(timezone.utc) + BJ
     return None
 
 

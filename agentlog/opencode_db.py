@@ -151,7 +151,7 @@ def _read_session_v2_messages(con, sid):
     return msgs
 
 
-def collect_opencode_groups():
+def collect_opencode_groups(strict=False):
     """Collect all opencode conversations from the SQLite database into
     groups: (cwd, title) -> {"msgs": [deduped, chronological], "tcreate",
     "tupdate"}. Shared by the export ingestion and the manual prune."""
@@ -162,6 +162,8 @@ def collect_opencode_groups():
         con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True)
     except Exception as e:
         log(f"[opencode-db] cannot open {dbp}: {e}")
+        if strict:
+            raise
         return {}
     try:
         cur = con.cursor()
@@ -175,14 +177,17 @@ def collect_opencode_groups():
             for sid, directory, title, tcreate, tupdate in cur.fetchall():
                 sessions[sid] = [directory, title, tcreate, tupdate, "legacy"]
         except sqlite3.OperationalError as e:
+            if strict and "no such table" not in str(e).lower():
+                raise
             log(f"[opencode-db] legacy session table unavailable: {e}")
         try:
             cur.execute("SELECT id, directory, title, time_created, time_updated "
                         "FROM session_v2 WHERE parent_id IS NULL")
             for sid, directory, title, tcreate, tupdate in cur.fetchall():
                 sessions[sid] = [directory, title, tcreate, tupdate, "v2"]
-        except sqlite3.OperationalError:
-            pass
+        except sqlite3.OperationalError as e:
+            if strict and "no such table" not in str(e).lower():
+                raise
         # Aggregate per (project, conversation): opencode's UI lets one project
         # run several parallel conversations (browser-like tabs), each with its
         # own title, while forks/compactions clone the history under a new

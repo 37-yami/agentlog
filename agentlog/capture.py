@@ -114,16 +114,9 @@ def collect_capture_groups():
     return agg
 
 
-def ingest_capture(state):
-    if not os.path.isdir(CAPTURE_DIR):
-        # Capture data gone entirely -> no project is covered any more and
-        # the legacy scrape resumes everywhere.
-        state.pop("_capture_covered", None)
-        return
+def collect_capture_exports():
+    """Actual merged export data/fingerprints shared by ingestion and pruning."""
     agg = collect_capture_groups()
-    # Rebuild the covered set from what capture data actually shows (stale
-    # markers disappear automatically once data is deleted).
-    state["_capture_covered"] = {ck: True for ck in agg}
     # A routed project can also contain uncaptured turns (free models,
     # subscription clients, pre-routing history). Merge those rather than
     # replacing the entire project's history with API captures.
@@ -147,7 +140,20 @@ def ingest_capture(state):
                         mtime = max(mtime, os.stat(full).st_mtime)
                     except OSError:
                         pass
-        write_export(p["agent"], p["cwd"], None, messages[0][0], messages,
-                     "capture:" + ck, mtime, len(messages), state,
+        p["msgs"], p["mtime"], p["size"] = messages, mtime, len(messages)
+    return agg
+
+
+def ingest_capture(state):
+    if not os.path.isdir(CAPTURE_DIR):
+        state.pop("_capture_covered", None)
+        return
+    agg = collect_capture_exports()
+    state["_capture_covered"] = {ck: True for ck in agg}
+    for ck, p in agg.items():
+        if not p["msgs"] or not p["n"]:
+            continue
+        write_export(p["agent"], p["cwd"], None, p["msgs"][0][0], p["msgs"],
+                     "capture:" + ck, p["mtime"], p["size"], state,
                      include_thinking=config.INCLUDE_THINKING,
                      output_formats=config.OUTPUT_FORMATS)

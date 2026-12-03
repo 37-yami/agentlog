@@ -287,6 +287,32 @@ variables):
 
 Prunes are logged in `agentlog.log` with a `[prune]` prefix.
 
+Preview and result dialogs explain kept files too, even when nothing is eligible:
+for example, "Removed 8 archives; kept 3 small archives active within 24 hours."
+The count is questions plus answers, not conversation rounds. Custom thresholds
+are reflected in the feedback. Other skip reasons and file failures are reported
+separately. JSON exports are supported; orphan age uses actual message dates when
+available. Failed deletions are not reported as successes. Scans and cleanup share
+a state transaction so stale daemon snapshots do not overwrite prune markers.
+
+```bash
+python agentlog.py prune --dry-run   # inspect candidates and kept-file counts
+```
+
+## Runtime logs
+
+`agentlog.log` is separate from conversation archives. Entries include Beijing time,
+severity, process ID, export activity, cleanup summaries, proxy status and exception
+tracebacks, without full prompts, answers or authorization headers. At 2 MiB the log
+rotates with up to three backups. Rotation is retried later if an older window still
+holds the file open; new entries are retained.
+
+- Qt: service menu or tray menu -> **View runtime log** (read-only, refresh/open).
+- Classic GUI: **运行日志** button at the bottom.
+- CLI: `python agentlog.py logs --lines 100`.
+
+Logs, rotated backups and runtime lock files are ignored by Git.
+
 ## Desktop agents and IDEs
 
 WorkBuddy's local `~/.workbuddy/projects/**/*.jsonl` transcripts are now scanned

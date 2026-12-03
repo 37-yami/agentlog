@@ -70,6 +70,7 @@ class Job(QRunnable):
         try:
             result = self.work()
         except Exception as exc:
+            core.log("[gui-job] background operation failed", "ERROR", exc_info=True)
             self.signals.finished.emit(None, str(exc))
         else:
             self.signals.finished.emit(result, None)
@@ -1049,11 +1050,7 @@ class DesktopWindow(QMainWindow):
         def work():
             changed = formats != config.OUTPUT_FORMATS or thinking != config.INCLUDE_THINKING
             config.set_options(formats=formats, include_thinking=thinking)
-            state = core.load_state()
-            if changed:
-                state.clear()
-            core.scan_once(state)
-            core.save_state(state)
+            core.scan_and_save(reset=changed)
 
         def done(_):
             self.session_loaded = False
@@ -1111,23 +1108,33 @@ class DesktopWindow(QMainWindow):
 
         def inspect():
             state = core.load_state()
-            return core.prune_exports(state, dry_run=True, **options)
+            details = {}
+            files = core.prune_exports(state, dry_run=True, details=details, **options)
+            return files, details
 
-        def confirm(files):
+        def confirm(result):
+            from .i18n import LANG
+            files, details = result
+            summary = core.format_prune_feedback(details, language=LANG, preview=True)
             if not files:
-                self.statusBar().showMessage(tr('没有符合条件的小会话归档。'), 8000)
+                self.statusBar().showMessage(summary, 15000)
+                QMessageBox.information(self, tr('清理结果'), summary)
                 return
             names = "\n".join(Path(path).name for path in files[:6])
-            if QMessageBox.question(self, tr('确认清理'), f"{tr('将删除 ')}{len(files)}{tr(' 份归档，且不会自动重新生成。\n\n')}{names}",
+            if QMessageBox.question(self, tr('确认清理'), summary + "\n\n" + f"{tr('将删除 ')}{len(files)}{tr(' 份归档，且不会自动重新生成。\n\n')}{names}",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return
             def remove():
-                state = core.load_state()
-                removed = core.prune_exports(state, dry_run=False, **options)
-                core.save_state(state)
-                return removed
-            self.run_job("prune", remove, lambda _: self.refresh())
+                result = {}
+                core.prune_and_save(details=result, approved_files=files, **options)
+                return result
+            def done(result):
+                self.refresh()
+                text = core.format_prune_feedback(result, language=LANG)
+                self.statusBar().showMessage(text, 15000)
+                (QMessageBox.warning if result.get("errors") else QMessageBox.information)(self, tr('清理结果'), text)
+            self.run_job("prune", remove, done)
 
         self.run_job("prune-preview", inspect, confirm)
 
@@ -1225,8 +1232,46 @@ class DesktopWindow(QMainWindow):
             item = menu.addAction(title)
             item.triggered.connect(lambda checked=False, a=action: self.service_action(a))
         menu.addSeparator()
+        menu.addAction(tr('查看运行日志'), self.show_logs)
         menu.addAction(tr('打开偏好设置'), lambda: self.navigate(2))
         menu.exec(self.cursor().pos())
+
+    def show_logs(self):
+        from ..diagnostics import read_log_tail
+        existing = getattr(self, "log_dialog", None)
+        if existing is not None:
+            existing.show()
+            existing.raise_()
+            existing.activateWindow()
+            return
+        dialog = QDialog(self)
+        self.log_dialog = dialog
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setWindowTitle(tr('运行日志'))
+        dialog.resize(900, 580)
+        box = vertical(dialog, (20, 20, 20, 20), 12)
+        box.addWidget(label(config.LOG_FILE, "Muted", True))
+        preview = QPlainTextEdit()
+        preview.setReadOnly(True)
+        box.addWidget(preview, 1)
+        def refresh():
+            try:
+                preview.setPlainText(read_log_tail(300) or tr('暂无运行日志。'))
+                preview.verticalScrollBar().setValue(preview.verticalScrollBar().maximum())
+            except OSError as exc:
+                preview.setPlainText(str(exc))
+        actions = horizontal()
+        actions.addWidget(button(tr('刷新'), "refresh", refresh))
+        actions.addWidget(button(tr('打开日志文件'), "folder", lambda: self.open_path(config.LOG_FILE)))
+        actions.addStretch()
+        actions.addWidget(button(tr('关闭'), callback=dialog.close))
+        box.addLayout(actions)
+        timer = QTimer(dialog)
+        timer.timeout.connect(refresh)
+        timer.start(3000)
+        dialog.destroyed.connect(lambda: setattr(self, "log_dialog", None))
+        refresh()
+        dialog.show()
 
     def create_tray(self):
         self.tray = None
@@ -1238,6 +1283,7 @@ class DesktopWindow(QMainWindow):
         menu.addAction(tr('打开 agentlog'), self.restore)
         menu.addAction(tr('立即扫描'), self.scan)
         menu.addAction(tr('导出目录'), lambda: self.open_path(self.output_root))
+        menu.addAction(tr('查看运行日志'), self.show_logs)
         menu.addSeparator()
         menu.addAction(tr('退出界面'), self.quit_app)
         self.tray.setContextMenu(menu)

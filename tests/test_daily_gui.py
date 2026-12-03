@@ -12,6 +12,7 @@ if HAS_QT:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtCore import QDate
     from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtWidgets import QDialog, QPlainTextEdit
     from agentlog.daily import DayReport, DayConversation
     from agentlog.timeutil import parse_ts
     from agentlog.gui.qt_app import DesktopWindow
@@ -121,6 +122,31 @@ class TestDailyGUI(unittest.TestCase):
         self.assertIsNone(self.page.report)
         self.jobs[-1][2]((DayReport(previous, (c,)), []))
         self.assertIsNotNone(self.page.tree.currentItem().parent())
+
+    def test_cleanup_preview_explains_recent_protected_files_even_when_nothing_eligible(self):
+        from agentlog.gui.i18n import LANG
+        with patch("agentlog.gui.qt_app.QDialog.exec", return_value=QDialog.DialogCode.Accepted):
+            self.window.prune()
+        self.assertEqual(self.jobs[-1][0], "prune-preview")
+        details = {"candidates": 0, "hours": 24, "min_messages": 5,
+                   "skipped": {"recent": 3, "above_threshold": 85}}
+        with patch("agentlog.gui.qt_app.QMessageBox.information") as show:
+            self.jobs[-1][2](([], details))
+        text = show.call_args.args[2]
+        self.assertIn("3", text)
+        self.assertIn("24", text)
+        self.assertIn("85", text)
+
+    def test_runtime_log_view_is_read_only(self):
+        from agentlog import config
+        log = Path(self.tmp.name) / "runtime.log"
+        log.write_text("[prune-summary] recent=3\n", encoding="utf-8")
+        with patch.object(config, "LOG_FILE", str(log)):
+            self.window.show_logs()
+            preview = self.window.log_dialog.findChild(QPlainTextEdit)
+            self.assertTrue(preview.isReadOnly())
+            self.assertIn("recent=3", preview.toPlainText())
+            self.window.log_dialog.close()
 
 
 if __name__ == "__main__":

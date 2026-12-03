@@ -7,8 +7,8 @@ import time
 from . import config
 from .capture import PROXY_PORT, proxy_alive
 from .config import HERE, ICON_PATH, LOG_FILE, OUTPUT_FORMATS, STATE_FILE
-from .daemon import load_state, log, run_loop, save_state, scan_once
-from .prune import prune_exports
+from .daemon import load_state, log, run_loop, save_state, scan_once, scan_and_save
+from .prune import prune_exports, prune_and_save, format_prune_feedback
 from .winapi import (CREATE_NO_WINDOW, SYSTEMD_UNIT_DIR, SYSTEMD_UNIT_PATH,
                      autostart_blocked, create_shortcut, detach_streams,
                      find_agentlog_pids, kill_all_agentlog, pythonw_exe,
@@ -289,7 +289,7 @@ def cmd_build_icon(src):
     build_icon(src)
 
 
-def cmd_prune(min_messages=None, hours=None):
+def cmd_prune(min_messages=None, hours=None, dry_run=False):
     """Manually remove exports of tiny stale conversations (<= n messages,
     newest older than the given hours; defaults from config) plus orphaned
     exports whose source transcripts are already gone."""
@@ -299,16 +299,18 @@ def cmd_prune(min_messages=None, hours=None):
         kw["min_messages"] = min_messages
     if hours is not None:
         kw["hours"] = hours
-    targets = prune_exports(state, dry_run=True, **kw)
+    details = {}
+    targets = prune_exports(state, dry_run=True, details=details, **kw)
     if not targets:
-        print("nothing to prune.")
+        print(format_prune_feedback(details, language="en", preview=True))
         return
     for f in targets:
         print("  would remove:", os.path.relpath(f, config.HERE))
-    removed = prune_exports(state, dry_run=False, **kw)
-    save_state(state)
-    print(f"pruned {len(removed)} file(s); regeneration is blocked by the "
-          f"state marker until a conversation gets new messages.")
+    if dry_run:
+        print(format_prune_feedback(details, language="en", preview=True))
+        return
+    prune_and_save(approved_files=targets, details=details, **kw)
+    print(format_prune_feedback(details, language="en"))
 
 
 def cmd_route():
@@ -354,11 +356,13 @@ def main():
                     choices=["run", "once", "start", "stop",
                              "status", "install", "uninstall",
                              "gui-shortcut", "build-icon", "route",
-                             "prune", "daily"])
+                             "prune", "daily", "logs"])
     ap.add_argument("path", nargs="?", default="")
     ap.add_argument("--date", help="daily: Beijing calendar date (YYYY-MM-DD; default: today)")
     ap.add_argument("--agent", help="daily: show only this agent")
     ap.add_argument("--output", help="daily: export to a file instead of printing")
+    ap.add_argument("--dry-run", action="store_true", help="prune: report without deleting files")
+    ap.add_argument("--lines", type=int, default=200, help="logs: number of recent lines (default: 200)")
     ap.add_argument("-t", "--include-thinking", action="store_true",
                     help="Include thinking/reasoning content in output")
     ap.add_argument("-f", "--format", nargs="+", choices=["txt", "md", "json"],
@@ -384,9 +388,7 @@ def main():
         write_pid(os.getpid())
         run_loop()
     elif args.action == "once":
-        state = load_state()
-        scan_once(state)
-        save_state(state)
+        scan_and_save()
         print("scan complete. see log:", LOG_FILE)
     elif args.action == "start":
         cmd_start()
@@ -405,7 +407,11 @@ def main():
     elif args.action == "route":
         cmd_route()
     elif args.action == "prune":
-        cmd_prune(min_messages=args.min_messages, hours=args.hours)
+        cmd_prune(min_messages=args.min_messages, hours=args.hours, dry_run=args.dry_run)
+    elif args.action == "logs":
+        from .diagnostics import read_log_tail
+        print("Runtime log:", config.LOG_FILE)
+        print(read_log_tail(args.lines) or "No runtime log entries yet.")
     elif args.action == "daily":
         from .daily import collect_day, export_day, render_day
         if len(args.format) != 1:

@@ -109,6 +109,16 @@ class TestCapture(unittest.TestCase):
         self.assertIn("free-model answer", text)
         group = next(iter(self.cap.collect_capture_groups().values()))
         self.assertEqual(group["source_files"], [os.path.abspath(raw)])
+        # Cleanup must use exactly the merged export's fingerprint, not the
+        # old raw capture turn count, or the next scan resurrects the file.
+        from agentlog.prune import prune_exports
+        state = {}
+        with patch("agentlog.daily.load_agents", return_value=[watch]):
+            ingest_capture(state)
+            removed = prune_exports(state, agents=[], include_db=False, min_messages=5, hours=24)
+            self.assertEqual(len(removed), 1)
+            ingest_capture(state)
+        self.assertFalse(os.path.exists(os.path.join(config.OUTPUT_ROOT, "claude", "lab-proj.md")))
 
 
 if __name__ == "__main__":

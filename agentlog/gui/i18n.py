@@ -16,6 +16,12 @@ GUI_CFG = os.path.join(HERE, "agentlog_gui.json")
 LANG = "zh"
 
 EN = {
+    "清理结果": "Cleanup result",
+    "运行日志": "Runtime log",
+    "查看运行日志": "View runtime log",
+    "打开日志文件": "Open log file",
+    "暂无运行日志。": "No runtime log entries yet.",
+    "关闭": "Close",
     "打开完整记录": "Open full conversation",
     "原始记录": "Original source",
     "会话日期": "Conversation dates",

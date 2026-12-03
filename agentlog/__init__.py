@@ -27,8 +27,8 @@ from .capture import (CAPTURE_DIR, PROXY_PORT, norm_cwd, covered_key,
                       proxy_alive, ingest_capture)
 from .daemon import (scan_once, run_loop, log, load_state, save_state,
                      ingest_jsonl_agent, collect_jsonl_groups,
-                     start_proxy_thread)
-from .prune import prune_exports
+                     start_proxy_thread, scan_and_save)
+from .prune import prune_exports, prune_and_save, format_prune_feedback
 from .winapi import (run_cmd, pythonw_exe, read_pid, is_running,
                      write_pid, detach_streams, acquire_run_lock,
                      find_agentlog_pids, kill_all_agentlog, create_shortcut,

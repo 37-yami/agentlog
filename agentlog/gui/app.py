@@ -492,6 +492,7 @@ class AgentLogGUI:
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
         ttk.Button(bottom, text="最小化到托盘", command=self.minimize).pack(side="left")
+        ttk.Button(bottom, text="运行日志", command=self.show_logs).pack(side="left", padx=8)
         ttk.Button(bottom, text="退出", command=self.quit_app).pack(side="right")
         self.hint = tk.StringVar(value="就绪，归档保存在本地。")
         ttk.Label(bottom, textvariable=self.hint, style="Sub.TLabel", wraplength=590).pack(
@@ -645,25 +646,27 @@ class AgentLogGUI:
                 return
             min_messages, hours = thresholds
             state = core.load_state()
+            details = {}
             targets = core.prune_exports(state, min_messages=min_messages,
-                                         hours=hours, dry_run=True)
+                                         hours=hours, dry_run=True, details=details)
             if not targets:
-                self.hint.set(f"没有符合条件的小会话 (≤ {min_messages} 条且超过 "
-                              f"{hours:g} 小时)。")
+                text = core.format_prune_feedback(details, preview=True)
+                self.hint.set(text)
+                messagebox.showinfo("清理结果", text, parent=self.root)
                 return
             names = "\n".join("  " + os.path.basename(f) for f in targets[:8])
             more = f"\n  ...等共 {len(targets)} 个文件" if len(targets) > 8 else ""
             if not messagebox.askyesno(
                     "确认清理",
-                    f"将删除 {len(targets)} 个小会话导出文件"
+                    core.format_prune_feedback(details, preview=True) + "\n\n" + f"将删除 {len(targets)} 个小会话导出文件"
                     f"(消息数 ≤ {min_messages} 且超过 {hours:g} 小时):\n"
                     f"{names}{more}\n\n删除后不会自动重新生成。确定?"):
                 return
-            removed = core.prune_exports(state, min_messages=min_messages,
-                                         hours=hours, dry_run=False)
-            core.save_state(state)
-            self.hint.set(f"已清理 {len(removed)} 个小会话文件 "
-                          f"(n={min_messages}, {hours:g}h)。")
+            core.prune_and_save(min_messages=min_messages, hours=hours,
+                                details=details, approved_files=targets)
+            text = core.format_prune_feedback(details)
+            self.hint.set(text)
+            (messagebox.showwarning if details.get("errors") else messagebox.showinfo)("清理结果", text, parent=self.root)
         except Exception as e:
             self.hint.set(f"清理出错: {e}")
         self.refresh_exports()
@@ -690,15 +693,7 @@ class AgentLogGUI:
             core.config.set_options(include_thinking=new_thinking,
                                     formats=formats)
             
-            state = core.load_state()
-            if settings_changed:
-                # Drop the mtime/size cache entirely: write_export() dedupes
-                # on mtime/size alone, so merely removing "out" would keep
-                # every file skipped and nothing would be regenerated.
-                state.clear()
-            
-            core.scan_once(state)
-            core.save_state(state)
+            core.scan_and_save(reset=settings_changed)
             self._session_cache = None
             if self.notebook.index("current") == 1:
                 self._refresh_sessions(force=True)
@@ -707,6 +702,27 @@ class AgentLogGUI:
         except Exception as e:
             self.hint.set(f"扫描出错: {e}")
         self.refresh_exports()
+
+    def show_logs(self):
+        from ..diagnostics import read_log_tail
+        win = tk.Toplevel(self.root)
+        win.title("运行日志")
+        win.geometry("900x580")
+        ttk.Label(win, text=config.LOG_FILE).pack(anchor="w", padx=12, pady=8)
+        preview = tk.Text(win, wrap="none", state="disabled")
+        preview.pack(fill="both", expand=True, padx=12)
+        def refresh():
+            try:
+                text = read_log_tail(300) or "暂无运行日志。"
+            except OSError as exc:
+                text = str(exc)
+            preview.configure(state="normal")
+            preview.delete("1.0", "end")
+            preview.insert("1.0", text)
+            preview.configure(state="disabled")
+            preview.see("end")
+        ttk.Button(win, text="刷新", command=refresh).pack(pady=8)
+        refresh()
 
     def toggle_autostart(self):
         if self.auto_var.get():

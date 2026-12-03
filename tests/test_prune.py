@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 
 from agentlog import config, daemon
@@ -11,6 +12,7 @@ from agentlog.config import BJ
 from agentlog.extract import should_prune
 from agentlog.parsers import parse_claude
 from agentlog.prune import prune_exports
+from agentlog.prune import format_prune_feedback
 
 
 def _msg(ts_min_ago, role="user", text="x"):
@@ -58,6 +60,9 @@ class TestManualPrune(unittest.TestCase):
         os.makedirs(self.proj)
         self.old_min = config.MIN_MESSAGES
         config.MIN_MESSAGES = 5
+        logging = patch.object(config, "LOG_FILE", os.path.join(self.tmp, "runtime.log"))
+        logging.start()
+        self.addCleanup(logging.stop)
 
     def tearDown(self):
         config.OUTPUT_ROOT = self.old_root
@@ -139,6 +144,58 @@ class TestManualPrune(unittest.TestCase):
                                  "lab-proj-新小会话.md"]))
         k = "claude:grp:E:\\lab\\proj|旧小会话"
         self.assertTrue(state[k].get("pruned"))
+
+    def test_feedback_counts_recent_small_and_large_archives(self):
+        self._write("old.jsonl", "old", "old small", "answer", minutes_ago=60 * 48)
+        self._write("new.jsonl", "new", "new small", "answer", minutes_ago=60)
+        state = {}
+        self._ingest(state)
+        watch = {"agent": "claude", "parser": parse_claude, "globs": [os.path.join(self.proj, "*.jsonl")]}
+        details = {}
+        targets = prune_exports(state, agents=[watch], include_db=False, include_capture=False,
+                                dry_run=True, details=details)
+        self.assertEqual(len(targets), 1)
+        self.assertEqual(details["skipped"], {"recent": 1})
+        self.assertIn("1 份小会话因未满 24 小时而保留", format_prune_feedback(details, preview=True))
+        self.assertTrue(all(os.path.exists(p) for p in targets))
+
+    def test_delete_failure_is_reported_and_does_not_mark_group_pruned(self):
+        self._write("old.jsonl", "old", "old small", "answer", minutes_ago=60 * 48)
+        state = {}
+        self._ingest(state)
+        watch = {"agent": "claude", "parser": parse_claude, "globs": [os.path.join(self.proj, "*.jsonl")]}
+        details = {}
+        with patch("agentlog.prune.os.remove", side_effect=PermissionError("file is open")):
+            removed = prune_exports(state, agents=[watch], include_db=False, include_capture=False, details=details)
+        self.assertEqual(removed, [])
+        self.assertEqual(len(details["errors"]), 1)
+        self.assertFalse(any(v.get("pruned") for v in state.values() if isinstance(v, dict)))
+        with open(config.LOG_FILE, encoding="utf-8") as fh:
+            self.assertIn("prune-delete-error", fh.read())
+
+    def test_json_orphan_uses_messages_and_actual_dates_even_after_recent_copy(self):
+        cdir = os.path.join(config.OUTPUT_ROOT, "claude")
+        os.makedirs(cdir)
+        path = os.path.join(cdir, "orphan.json")
+        old = (datetime.now(timezone.utc) + BJ - timedelta(hours=48)).strftime("%Y-%m-%d %H:%M:%S")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"messages": [{"role": "user", "text": "question", "time": old}]}, fh)
+        details = {}
+        targets = prune_exports({}, agents=[], include_capture=False, dry_run=True, details=details)
+        self.assertEqual(targets, [path])
+        self.assertEqual(details["candidates"], 1)
+
+    def test_unavailable_source_is_not_treated_as_orphan(self):
+        self._write("old.jsonl", "old", "old small", "answer", minutes_ago=60 * 48)
+        state = {}
+        self._ingest(state)
+        def broken(path):
+            raise OSError("source unavailable")
+        watch = {"agent": "claude", "parser": broken, "globs": [os.path.join(self.proj, "*.jsonl")]}
+        details = {}
+        self.assertEqual(prune_exports(state, agents=[watch], include_db=False, include_capture=False,
+                                       dry_run=True, details=details), [])
+        self.assertEqual(details["skipped"], {"source_unavailable": 1})
 
     def test_orphan_files_caught(self):
         # 孤儿: 源数据不存在的导出文件(如项目已删除), 头部 4 条 + 文件超 24h

@@ -8,11 +8,20 @@ from datetime import datetime
 
 from .. import extract as _extract
 from ..opencode_db import FORK_SUFFIX_RE, opencode_db_path
-from ..parsers import AGENTS, iter_transcripts
+from ..parsers import AGENTS, iter_transcript_sources, parse_transcript, transcript_mtime
 from ..timeutil import parse_ts
 
 # (agent, project, title, sid_short, start_time, update_time, msg_count, full_sid, cwd)
-Session = tuple
+class Session(tuple):
+    """Keep the nine-field tuple API, with a separate display-only client."""
+    def __new__(cls, fields, client=""):
+        obj = super().__new__(cls, fields)
+        obj.client = client
+        return obj
+
+    @property
+    def agent_label(self):
+        return self.client or self[0]
 
 
 def collect_sessions(sel_agent="全部", search_key=""):
@@ -94,10 +103,11 @@ def collect_sessions(sel_agent="全部", search_key=""):
     for watch in AGENTS:
         if watch.get("source") == "opencode_db":
             continue
-        agent_name, parser = watch["agent"], watch["parser"]
-        for full_path in iter_transcripts(watch):
+        agent_name = watch["agent"]
+        for paths in iter_transcript_sources(watch):
+            full_path = paths[0]
             try:
-                cwd, sid, title, start_dt, msgs = parser(full_path)
+                (cwd, sid, title, start_dt, msgs), client = parse_transcript(watch, paths)
             except Exception:
                 continue
             if not msgs:
@@ -108,7 +118,7 @@ def collect_sessions(sel_agent="全部", search_key=""):
             sid_short = sid_clean[:8] if len(sid_clean) > 8 else sid_clean
             conv_title = _extract.clean_title(title) or _extract.first_user_title(msgs)
             try:
-                mtime = os.stat(full_path).st_mtime
+                mtime = transcript_mtime(paths)
             except OSError:
                 continue
             project = cwd or "unknown"
@@ -123,9 +133,9 @@ def collect_sessions(sel_agent="全部", search_key=""):
                         and search_key not in sid_short.lower()
                         and search_key not in agent_name.lower()):
                     continue
-            sessions.append((agent_name, project, conv_title, sid_short,
+            sessions.append(Session((agent_name, project, conv_title, sid_short,
                              start_time, update_time, len(msgs), sid,
-                             cwd or ""))
+                             cwd or ""), client=client))
 
     sessions.sort(key=lambda x: x[5], reverse=True)
     return sessions, sorted(agents_set)

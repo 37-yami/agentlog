@@ -5,6 +5,7 @@ from . import config
 from .config import HERE
 from .export import cleanup_exports, write_export
 from .timeutil import parse_ts, path_tail
+from .clients import codex_client_label
 
 CAPTURE_DIR = os.path.join(HERE, "capture")
 PROXY_PORT = int(os.environ.get("AGENTLOG_PROXY_PORT", "8765"))
@@ -141,6 +142,7 @@ def collect_capture_exports():
                     except OSError:
                         pass
         p["msgs"], p["mtime"], p["size"] = messages, mtime, len(messages)
+        p["client"] = codex_client_label(c.client for c in conversations) if p["agent"] == "codex" else None
     return agg
 
 
@@ -156,4 +158,4 @@ def ingest_capture(state):
         write_export(p["agent"], p["cwd"], None, p["msgs"][0][0], p["msgs"],
                      "capture:" + ck, p["mtime"], p["size"], state,
                      include_thinking=config.INCLUDE_THINKING,
-                     output_formats=config.OUTPUT_FORMATS)
+                     output_formats=config.OUTPUT_FORMATS, client=p.get("client"))

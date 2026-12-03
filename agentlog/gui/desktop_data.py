@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .i18n import tr
+from ..clients import export_client
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,11 @@ class ExportFile:
     modified: float
     messages: int
     size: int
+    client: str = ""
+
+    @property
+    def agent_label(self):
+        return self.client or self.agent
 
     @property
     def title(self):
@@ -73,10 +79,11 @@ def list_exports(root, cache=None):
                 key = (str(path), stat.st_mtime_ns, stat.st_size)
                 live.add(key)
                 if key not in cache:
-                    cache[key] = message_count(path, extension)
+                    cache[key] = (message_count(path, extension), export_client(path) if agent.name == "codex" else "")
+                count, client = cache[key]
                 result.append(ExportFile(str(path), agent.name, path.name, extension,
                                          directory.name == "_thinking", stat.st_mtime,
-                                         cache[key], stat.st_size))
+                                         count, stat.st_size, client))
     for key in list(cache):
         if key not in live:
             del cache[key]
@@ -94,7 +101,7 @@ def filter_exports(items, query="", agent=None, extension=None, thinking=None):
             if (agent == tr("全部 Agent") or item.agent == agent)
             and (extension == tr("全部格式") or item.extension == extension.lower())
             and (thinking == tr("全部内容") or item.thinking == (thinking == tr("含思考内容")))
-            and (not query or query in (item.name + " " + item.agent).casefold())]
+            and (not query or query in (item.name + " " + item.agent_label).casefold())]
 
 
 def read_preview(path, limit=12000):

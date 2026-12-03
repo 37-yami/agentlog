@@ -198,6 +198,8 @@ class TestManualPrune(unittest.TestCase):
         self.assertEqual(details["skipped"], {"source_unavailable": 1})
 
     def test_orphan_files_caught(self):
+        # Orphan behavior is independent of the developer's installed agents.
+        pruner = dict(agents=[], include_db=False, include_capture=False)
         # 孤儿: 源数据不存在的导出文件(如项目已删除), 头部 4 条 + 文件超 24h
         cdir = os.path.join(config.OUTPUT_ROOT, "claude")
         os.makedirs(cdir)
@@ -212,9 +214,9 @@ class TestManualPrune(unittest.TestCase):
         os.utime(orphan, (old, old))
 
         state = {}
-        targets = prune_exports(state, dry_run=True)
+        targets = prune_exports(state, dry_run=True, **pruner)
         self.assertIn(orphan, targets)
-        removed = prune_exports(state, dry_run=False)
+        removed = prune_exports(state, dry_run=False, **pruner)
         self.assertEqual(removed, [orphan])
         self.assertFalse(os.path.exists(orphan))
 
@@ -224,7 +226,7 @@ class TestManualPrune(unittest.TestCase):
             if False else None
         with open(fresh, "w", encoding="utf-8") as fh:
             fh.write("- **Messages:** 4\n")
-        self.assertEqual(prune_exports(state, dry_run=True), [])
+        self.assertEqual(prune_exports(state, dry_run=True, **pruner), [])
 
 
 if __name__ == "__main__":

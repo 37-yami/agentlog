@@ -11,6 +11,7 @@ from agentlog.daemon import collect_jsonl_groups, ingest_jsonl_agent
 from agentlog.capture import covered_key
 from agentlog.gui.sessions import collect_sessions
 from agentlog.parsers import iter_transcripts, parse_codex
+from agentlog.parsers import iter_transcript_sources, parse_transcript
 
 
 class TestCodex(unittest.TestCase):
@@ -122,6 +123,47 @@ class TestCodex(unittest.TestCase):
                 fh.write(json.dumps({"timestamp": "2026-12-03T02:00:00Z",
                                      "type": kind, "payload": payload}) + "\n")
         return path
+
+    def test_shared_cli_session_retains_ide_continuation_and_cli_answer_authority(self):
+        paths = []
+        for source, messages in (("cli", [("q1", "user", "question"), ("a1", "assistant", "CLI answer")]),
+                                 ("vscode", [("q1", "user", "question"), ("a1", "assistant", "changed IDE mirror"),
+                                             ("q2", "user", "IDE continuation"), ("a2", "assistant", "IDE answer")])):
+            path = Path(self.tmp.name) / (source + ".jsonl")
+            events = [{"timestamp": "2026-12-03T01:00:00Z", "type": "session_meta", "payload": {
+                "id": "shared", "cwd": "E:/p", "source": source}}]
+            for i, (mid, role, text) in enumerate(messages):
+                events.append({"timestamp": "2026-12-03T01:%02d:00Z" % i, "type": "response_item",
+                               "payload": {"type": "message", "id": mid, "role": role, "content": text}})
+            path.write_text("\n".join(json.dumps(e) for e in events), encoding="utf-8")
+            paths.append(str(path))
+        watch = dict(self.watch, globs=paths)
+        sources = list(iter_transcript_sources(watch))
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(sources[0][0], paths[0])
+        parsed, client = parse_transcript(watch, sources[0])
+        self.assertEqual(client, "Codex CLI + IDE")
+        self.assertEqual([m[2] for m in parsed[4]], ["question", "CLI answer", "IDE continuation", "IDE answer"])
+        with patch("agentlog.gui.sessions.AGENTS", [watch]), \
+                patch("agentlog.gui.sessions.opencode_db_path", return_value=None):
+            sessions, agents = collect_sessions(sel_agent="codex")
+        self.assertEqual(agents, ["codex"])
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0].agent_label, "Codex CLI + IDE")
+        self.assertEqual(len(sessions[0]), 9)
+        self.assertEqual(sessions[0][6], 4)
+
+    def test_ide_source_overrides_cli_backend_originator(self):
+        rows = self.fixture()
+        rows[0][1].update(source="vscode", originator="codex-tui")
+        self.write(rows)
+        parsed, client = parse_transcript(self.watch, (str(self.path),))
+        self.assertEqual(client, "Codex IDE")
+
+    def test_unknown_source_is_not_guessed_as_cli(self):
+        self.write(self.fixture())
+        parsed, client = parse_transcript(self.watch, (str(self.path),))
+        self.assertEqual(client, "codex")
 
 
 if __name__ == "__main__":

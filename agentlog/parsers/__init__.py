@@ -12,7 +12,7 @@ from .pi import parse_pi
 from .claude import parse_claude
 from .opencode import parse_opencode
 from .generic import parse_generic
-from .codex import parse_codex, codex_identity
+from .codex import parse_codex, codex_identity, merge_codex_copies
 
 PARSERS = {
     "codebuddy": parse_codebuddy,
@@ -73,7 +73,7 @@ def load_agents():
     return result
 
 
-def iter_transcripts(watch):
+def iter_transcript_sources(watch):
     """Use the same discovery and exclusion rules for exports and the GUI."""
     seen = set()
     codex_copies = {}
@@ -92,13 +92,35 @@ def iter_transcripts(watch):
                     except OSError:
                         continue
                     rank = priority, stat.st_mtime_ns, stat.st_size
-                    previous = codex_copies.get(sid)
-                    if previous is None or rank > previous[0]:
-                        codex_copies[sid] = rank, path
+                    codex_copies.setdefault(sid, []).append((rank, path))
                     continue
-            yield path
-    for rank, path in codex_copies.values():
-        yield path
+            yield (path,)
+    for copies in codex_copies.values():
+        yield tuple(path for rank, path in sorted(copies, reverse=True))
+
+
+def iter_transcripts(watch):
+    """Compatibility iterator yielding the preferred source of each session."""
+    for paths in iter_transcript_sources(watch):
+        yield paths[0]
+
+
+def parse_transcript(watch, paths):
+    if watch["parser"] is parse_codex:
+        return merge_codex_copies(paths)
+    return watch["parser"](paths[0]), ""
+
+
+def transcript_mtime(paths):
+    times = []
+    for path in paths:
+        try:
+            times.append(os.stat(path).st_mtime)
+        except OSError:
+            pass
+    if not times:
+        raise FileNotFoundError(paths[0])
+    return max(times)
 
 
 AGENTS = load_agents()

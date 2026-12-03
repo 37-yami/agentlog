@@ -1,16 +1,19 @@
 """Codex rollout transcripts (session_meta / response_item / event_msg)."""
 import json
 import os
+from difflib import SequenceMatcher
+from collections import Counter
 
 from ..extract import extract_text, resolve_cwd
 from ..timeutil import parse_ts
+from ..clients import CODEX_CLI, CODEX_IDE, codex_client_label
 
 
 def codex_identity(path):
     """Identify mirrored rollouts without parsing the whole conversation.
 
     CLI is authoritative when the same session is present in both CLI and IDE
-    stores. Within the same origin, discovery chooses the newest full snapshot.
+    stores. Within the same origin, discovery ranks the newest snapshot first.
     An IDE-only session remains eligible for capture.
     """
     try:
@@ -44,7 +47,16 @@ def codex_identity(path):
     return None, 0, ""
 
 
-def parse_codex(path):
+def codex_client(path):
+    _sid, priority, source = codex_identity(path)
+    if source in ("vscode", "ide", "desktop", "app-server"):
+        return CODEX_IDE
+    if priority == 2:
+        return CODEX_CLI
+    return "codex"
+
+
+def parse_codex(path, _message_ids=None):
     """Read canonical response items, using old UI events only as a fallback.
 
     Codex can store the same message in both forms. Never concatenate those
@@ -54,6 +66,7 @@ def parse_codex(path):
     messages = []
     events = []
     pending_thinking = []
+    message_ids = {}
     with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
             try:
@@ -87,6 +100,8 @@ def parse_codex(path):
                             thinking = "\n".join(pending_thinking + ([thinking] if thinking else []))
                             pending_thinking.clear()
                         messages.append((ts, role, text, thinking))
+                        mid = payload.get("id")
+                        message_ids[id(messages[-1])] = mid if isinstance(mid, str) else None
                 elif payload.get("type") == "reasoning":
                     # Only the readable summary, never encrypted_content.
                     summary = payload.get("summary") or []
@@ -103,5 +118,69 @@ def parse_codex(path):
     roles = {m[1] for m in messages if m[2]}
     messages.extend(m for m in events if m[1] not in roles)
     messages.sort(key=lambda m: (m[0] is None, m[0]))
+    if _message_ids is not None:
+        _message_ids.extend(message_ids.get(id(m)) for m in messages)
     return (resolve_cwd(cwd, os.path.basename(os.path.dirname(path))),
             sid, None, start, messages)
+
+
+def merge_codex_copies(paths):
+    """Prefer CLI for shared messages, retain IDE-only continuations.
+
+    Paths arrive in authority order. Stable message IDs align changed copies;
+    old rollouts without IDs align on role/text. A conflicting mirrored answer
+    keeps the primary copy, while inserted turns remain part of the session.
+    """
+    primary = None
+    messages, identifiers, clients = [], [], []
+    failure = None
+    for path in paths:
+        ids = []
+        try:
+            parsed = parse_codex(path, ids)
+        except (OSError, ValueError) as exc:
+            failure = exc
+            from ..diagnostics import write_log
+            write_log("[codex-copy-read-error] " + str(path), "ERROR", exc_info=True)
+            continue
+        if primary is None:
+            primary = parsed
+            messages, identifiers = list(parsed[4]), ids
+            if messages:
+                clients.append(codex_client(path))
+            continue
+        primary = (primary[0] or parsed[0], primary[1] or parsed[1], primary[2] or parsed[2],
+                   primary[3] or parsed[3], primary[4])
+        incoming = parsed[4]
+        common_ids = set(i for i in identifiers if i) & set(i for i in ids if i)
+        def keys(items, keys):
+            return [("id", key) if key and key in common_ids else (m[1], m[2])
+                    for m, key in zip(items, keys)]
+        left, right = keys(messages, identifiers), keys(incoming, ids)
+        extra = []
+        for kind, a, b, c, d in SequenceMatcher(None, left, right, autojunk=False).get_opcodes():
+            if kind == "insert":
+                extra.extend(range(c, d))
+            elif kind == "replace":
+                # Conflicting mirrored text is subordinate to CLI. New user
+                # turns following it are genuine continuation, not a mirror.
+                old_users = Counter(m[2] for m in messages[a:b] if m[1] == "user")
+                for i in range(c, d):
+                    role, text = incoming[i][1:3]
+                    if role == "user":
+                        if old_users[text]:
+                            old_users[text] -= 1
+                        else:
+                            extra.extend(range(i, d))
+                            break
+        if extra:
+            messages.extend(incoming[i] for i in extra)
+            identifiers.extend(ids[i] for i in extra)
+            clients.append(codex_client(path))
+            ordered = sorted(zip(messages, identifiers), key=lambda pair: (pair[0][0] is None, pair[0][0]))
+            messages, identifiers = map(list, zip(*ordered))
+    if primary is None:
+        if failure:
+            raise failure
+        raise ValueError("No Codex transcript sources")
+    return (*primary[:4], messages), codex_client_label(clients)

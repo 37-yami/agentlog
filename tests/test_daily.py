@@ -200,6 +200,32 @@ class TestDaily(unittest.TestCase):
         self.assertIn("IDE-only answer", content)
         self.assertNotIn("mirrored IDE answer", content)
 
+    def test_ide_continuation_of_cli_session_keeps_its_day_and_source_links(self):
+        paths = []
+        previous = [("2026-12-02T01:00:00Z", "user", "original question"),
+                    ("2026-12-02T01:01:00Z", "assistant", "original answer")]
+        continuation = [("2026-12-03T01:00:00Z", "user", "continued in IDE"),
+                        ("2026-12-03T01:01:00Z", "assistant", "IDE response")]
+        for source, messages in (("cli", previous), ("vscode", previous + continuation)):
+            path = self.root / (source + ".jsonl")
+            rows = [{"timestamp": previous[0][0], "type": "session_meta",
+                     "payload": {"id": "shared", "cwd": "E:/project", "source": source}}]
+            rows.extend({"timestamp": ts, "type": "response_item", "payload": {
+                "type": "message", "role": role, "content": text}} for ts, role, text in messages)
+            path.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+            paths.append(str(path))
+        self.watches.append({"agent": "codex", "parser": parse_codex, "globs": paths})
+        report = collect_day("2026-12-03", agent="codex")
+        self.assertEqual(report.agents, ("codex",))
+        self.assertEqual(report.message_count, 2)
+        c = report.conversations[0]
+        self.assertEqual(c.client, "Codex CLI + IDE")
+        self.assertEqual(set(c.source_files), set(paths))
+        self.assertEqual(c.active_dates, ("2026-12-02", "2026-12-03"))
+        self.assertEqual([m[2] for m in c.messages], ["continued in IDE", "IDE response"])
+        self.assertEqual(json.loads(render_day(report, "json"))["conversations"][0]["client"], c.client)
+        self.assertEqual(collect_day("2026-12-02").message_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

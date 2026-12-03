@@ -13,8 +13,9 @@ from . import config
 from .capture import collect_capture_groups, covered_key, norm_cwd
 from .extract import clean_title, first_user_title
 from .opencode_db import collect_opencode_groups
-from .parsers import iter_transcripts, load_agents
+from .parsers import iter_transcript_sources, parse_transcript, load_agents
 from .parsers.codex import codex_identity
+from .clients import codex_client_label
 from .timeutil import fmt, path_tail
 
 
@@ -28,6 +29,7 @@ class DayConversation:
     messages: tuple
     source_files: tuple = ()
     active_dates: tuple = ()
+    client: str = ""
 
     @property
     def time_range(self):
@@ -164,7 +166,7 @@ def _collect_report(selected_day, agent):
     conversations, warnings = [], []
     merged = {}
 
-    def add(name, cwd, title, sid, source, messages, source_files=()):
+    def add(name, cwd, title, sid, source, messages, source_files=(), client=""):
         if agent and name != agent:
             return
         cwd = norm_cwd(cwd) or "(unknown)"
@@ -181,11 +183,13 @@ def _collect_report(selected_day, agent):
         # A real session ID takes precedence over the display title.
         key = name, cwd, sid or title
         if key not in merged:
-            merged[key] = [title, sid or "", source, [], set(), set()]
+            merged[key] = [title, sid or "", source, [], set(), set(), set()]
         merged[key][3].extend(items)
         merged[key][4].update(os.path.abspath(p) for p in source_files)
         merged[key][5].update(m[0].date().isoformat() for m in messages if m[0] is not None
                              and m[1] in ("user", "assistant") and m[2])
+        if client:
+            merged[key][6].add(client)
         return True
 
     try:
@@ -204,10 +208,10 @@ def _collect_report(selected_day, agent):
             except Exception as exc:
                 warnings.append(name + ": " + str(exc))
             continue
-        for path in iter_transcripts(watch):
+        for paths in iter_transcript_sources(watch):
             try:
-                cwd, sid, title, start, messages = watch["parser"](path)
-                add(name, cwd, title, sid, _origin(name, path), messages, (path,))
+                (cwd, sid, title, start, messages), client = parse_transcript(watch, paths)
+                add(name, cwd, title, sid, client or _origin(name, paths[0]), messages, paths, client)
             except Exception as exc:
                 warnings.append(name + ": " + str(exc))
 
@@ -254,13 +258,14 @@ def _collect_report(selected_day, agent):
             value[4].update(os.path.abspath(p) for p in group.get("source_files", ()))
             value[5].update(m[0].date().isoformat() for m in messages)
 
-    for (name, cwd, identity), (title, sid, source, messages, files, days) in merged.items():
+    for (name, cwd, identity), (title, sid, source, messages, files, days, clients) in merged.items():
         unique = {(m[0], m[1], m[2]): m for m in messages if selected_day is None or m[0].date() == selected_day}
         if not unique:
             continue
         ordered = tuple(sorted(unique.values(), key=lambda m: m[0]))
         conversations.append(DayConversation(name, cwd, title, sid, source, ordered,
-                                              tuple(sorted(files)), tuple(sorted(days))))
+                                              tuple(sorted(files)), tuple(sorted(days)),
+                                              codex_client_label(clients) if name == "codex" else ""))
     conversations.sort(key=lambda c: (c.agent, c.messages[0][0], c.title))
     return DayReport(selected_day.isoformat() if selected_day else "", tuple(conversations), tuple(warnings))
 
@@ -290,6 +295,7 @@ def render_day(report, output_format="md"):
                            "conversations": [
                                {"agent": c.agent, "project": c.cwd, "title": c.title,
                                 "session": c.session, "source": c.source,
+                                "client": c.client,
                                 "source_files": list(c.source_files), "active_dates": list(c.active_dates),
                                 "messages": [{"time": fmt(m[0]), "role": m[1], "text": m[2]}
                                              for m in c.messages]}

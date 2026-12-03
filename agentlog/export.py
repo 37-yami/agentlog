@@ -6,19 +6,21 @@ from . import config
 from .timeutil import fmt, path_tail
 
 
-def render(agent, cwd, sid, start, msgs, include_thinking=False, output_format="txt"):
+def render(agent, cwd, sid, start, msgs, include_thinking=False, output_format="txt", client=None):
     """Render messages to the requested format ("txt", "md", or "json")."""
     if output_format == "md":
-        return render_markdown(agent, cwd, sid, start, msgs, include_thinking)
+        return render_markdown(agent, cwd, sid, start, msgs, include_thinking, client)
     if output_format == "json":
-        return render_json(agent, cwd, sid, start, msgs, include_thinking)
-    return render_txt(agent, cwd, sid, start, msgs, include_thinking)
+        return render_json(agent, cwd, sid, start, msgs, include_thinking, client)
+    return render_txt(agent, cwd, sid, start, msgs, include_thinking, client)
 
 
-def render_txt(agent, cwd, sid, start, msgs, include_thinking=False):
+def render_txt(agent, cwd, sid, start, msgs, include_thinking=False, client=None):
     """Render messages in plain text format."""
     out = []
     out.append(f"# Agent: {agent}")
+    if client:
+        out.append(f"# Client: {client}")
     out.append(f"# Path: {cwd or '(unknown)'}")
     if sid:
         out.append(f"# Session: {sid}")
@@ -40,12 +42,14 @@ def render_txt(agent, cwd, sid, start, msgs, include_thinking=False):
     return "\n".join(out) + "\n"
 
 
-def render_markdown(agent, cwd, sid, start, msgs, include_thinking=False):
+def render_markdown(agent, cwd, sid, start, msgs, include_thinking=False, client=None):
     """Render messages in Markdown format."""
     out = []
     out.append(f"# Agent Conversation Log")
     out.append("")
     out.append(f"- **Agent:** {agent}")
+    if client:
+        out.append(f"- **Client:** {client}")
     out.append(f"- **Path:** `{cwd or '(unknown)'}`")
     if sid:
         out.append(f"- **Session:** `{sid}`")
@@ -85,7 +89,7 @@ def render_markdown(agent, cwd, sid, start, msgs, include_thinking=False):
     return "\n".join(out) + "\n"
 
 
-def render_json(agent, cwd, sid, start, msgs, include_thinking=False):
+def render_json(agent, cwd, sid, start, msgs, include_thinking=False, client=None):
     """Render messages in JSON format."""
     data = {
         "agent": agent,
@@ -94,6 +98,8 @@ def render_json(agent, cwd, sid, start, msgs, include_thinking=False):
         "start_beijing": fmt(start),
         "messages": []
     }
+    if client:
+        data["client"] = client
     for dt, role, text, thinking in msgs:
         msg = {
             "time": fmt(dt),
@@ -113,7 +119,7 @@ def exports_fallback(agent):
 
 
 def write_export(agent, cwd, sid, start, msgs, key, mtime, size, state,
-                 include_thinking=False, output_formats=None, title=None):
+                 include_thinking=False, output_formats=None, title=None, client=None):
     """Dedupe + render + write one conversation export. Shared by the file
     parser and the opencode SQLite ingestion. `title` (already cleaned) is
     appended to the filename so each conversation group of one project gets
@@ -122,7 +128,8 @@ def write_export(agent, cwd, sid, start, msgs, key, mtime, size, state,
         output_formats = config.OUTPUT_FORMATS
 
     prev = state.get(key)
-    if prev and prev.get("mtime") == mtime and prev.get("size") == size:
+    if (prev and prev.get("mtime") == mtime and prev.get("size") == size
+            and (prev.get("pruned") or prev.get("client") == client)):
         return False  # unchanged
 
     if not msgs:
@@ -158,7 +165,7 @@ def write_export(agent, cwd, sid, start, msgs, key, mtime, size, state,
         ext = ext_map.get(fmt_key, ".txt")
         fname = base_name + ext
         out_path = os.path.join(out_dir, fname)
-        text = render(agent, cwd, sid, start, msgs, include_thinking, fmt_key)
+        text = render(agent, cwd, sid, start, msgs, include_thinking, fmt_key, client)
         try:
             with open(out_path, "w", encoding="utf-8") as fh:
                 fh.write(text)
@@ -179,7 +186,7 @@ def write_export(agent, cwd, sid, start, msgs, key, mtime, size, state,
                 log(f"[write-error] {out_path}: {e3}")
 
     if written_paths:
-        state[key] = {"mtime": mtime, "size": size, "out": written_paths[0]}
+        state[key] = {"mtime": mtime, "size": size, "out": written_paths[0], "client": client}
         tag = "(thinking)" if include_thinking else ""
         from .daemon import log
         log(f"[write] {agent} {tag} -> {', '.join(os.path.basename(p) for p in written_paths)} ({len(msgs)} msgs)")

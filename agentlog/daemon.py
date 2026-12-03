@@ -13,7 +13,8 @@ from .config import (LOG_FILE, POLL_SECONDS,
 from .export import cleanup_exports, write_export
 from .extract import clean_title, first_user_title, is_probe
 from .opencode_db import ingest_opencode_db
-from .parsers import AGENTS, iter_transcripts
+from .parsers import AGENTS, iter_transcript_sources, parse_transcript, transcript_mtime
+from .clients import codex_client_label
 from .timeutil import fmt, path_tail
 from .diagnostics import write_log
 from .runtime_lock import file_lock
@@ -81,15 +82,16 @@ def collect_jsonl_groups(watch, errors=None):
     Shared by the export ingestion and the manual prune so both see exactly
     the same grouping (and therefore the same dedupe keys)."""
     groups = {}
-    for path in iter_transcripts(watch):
+    for paths in iter_transcript_sources(watch):
+        path = paths[0]
         try:
-            st = os.stat(path)
+            mtime = transcript_mtime(paths)
         except OSError:
             if errors is not None:
                 errors.append(path)
             continue
         try:
-            cwd, sid, title, start, msgs = watch["parser"](path)
+            (cwd, sid, title, start, msgs), client = parse_transcript(watch, paths)
         except Exception as e:
             log(f"[parse-error] {path}: {e}", "ERROR", exc_info=True)
             if errors is not None:
@@ -105,11 +107,13 @@ def collect_jsonl_groups(watch, errors=None):
         if not title:
             continue
         g = groups.setdefault((cwd, title),
-                              {"msgs": [], "start": None, "mtime": 0.0})
+                              {"msgs": [], "start": None, "mtime": 0.0, "clients": set()})
         g["msgs"].extend(msgs)
         if g["start"] is None:
             g["start"] = start
-        g["mtime"] = max(g["mtime"], st.st_mtime)
+        g["mtime"] = max(g["mtime"], mtime)
+        if client:
+            g["clients"].add(client)
     for g in groups.values():
         seen = set()
         uniq = []
@@ -140,7 +144,8 @@ def ingest_jsonl_agent(watch, state):
         write_export(agent, cwd, None, g["start"], g["msgs"], key,
                      g["mtime"], len(g["msgs"]), state, title=title,
                      include_thinking=config.INCLUDE_THINKING,
-                     output_formats=config.OUTPUT_FORMATS)
+                     output_formats=config.OUTPUT_FORMATS,
+                     client=codex_client_label(g["clients"]) if agent == "codex" else None)
         keep.setdefault(cwd, set()).add(stem)
     # Drop superseded files (per-session exports, older merges, or everything
     # when the capture covers the project).

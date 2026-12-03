@@ -153,12 +153,36 @@ class TestCodex(unittest.TestCase):
         self.assertEqual(len(sessions[0]), 9)
         self.assertEqual(sessions[0][6], 4)
 
-    def test_ide_source_overrides_cli_backend_originator(self):
+    def test_conflicting_source_and_originator_are_not_guessed(self):
         rows = self.fixture()
         rows[0][1].update(source="vscode", originator="codex-tui")
         self.write(rows)
         parsed, client = parse_transcript(self.watch, (str(self.path),))
-        self.assertEqual(client, "Codex IDE")
+        self.assertEqual(client, "codex")
+
+    def test_user_confirmed_client_override_is_scoped_to_session(self):
+        rows = self.fixture()
+        rows[0][1].update(source="vscode", originator="codex-tui")
+        self.write(rows)
+        watch = dict(self.watch, client_overrides={"session-1": "Codex CLI"})
+        _parsed, client = parse_transcript(watch, (str(self.path),))
+        self.assertEqual(client, "Codex CLI")
+        watch["client_overrides"] = {"another-session": "Codex CLI"}
+        _parsed, client = parse_transcript(watch, (str(self.path),))
+        self.assertEqual(client, "codex")
+        watch["client_overrides"] = {"session-1": "unrecognized"}
+        _parsed, client = parse_transcript(watch, (str(self.path),))
+        self.assertEqual(client, "codex")
+
+    def test_registry_loads_session_client_overrides(self):
+        from agentlog.parsers import load_agents
+        entry = {"name": "codex", "parser": "codex", "globs": [str(self.path)],
+                 "client_overrides": {"session-1": "Codex CLI"}}
+        cfg = Path(self.tmp.name) / "agents.json"
+        cfg.write_text(json.dumps({"agents": [entry]}), encoding="utf-8")
+        with patch("agentlog.parsers.HERE", self.tmp.name):
+            watch = next(w for w in load_agents() if w["agent"] == "codex")
+        self.assertEqual(watch["client_overrides"], entry["client_overrides"])
 
     def test_unknown_source_is_not_guessed_as_cli(self):
         self.write(self.fixture())

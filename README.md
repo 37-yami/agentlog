@@ -325,13 +325,27 @@ The library and session filters keep a single `codex` option; their Agent column
 shows `Codex CLI`, `Codex IDE`, or `Codex CLI + IDE` for merged copies with unique
 content from both. The archive stores this separately as `Client`, keeping the
 `codex` folder and Agent family unchanged. CodeBuddy and WorkBuddy stay separate.
-Explicit IDE metadata such as `source: vscode` takes precedence over the shared
-`codex-tui` backend name. Unknown origins remain `codex` rather than being guessed.
+If IDE metadata such as `source: vscode` conflicts with a CLI originator such as
+`codex-tui`, the frontend is uncertain and remains `codex`. Unknown origins also
+remain `codex` rather than being guessed. User-confirmed labels can be set per
+session ID with `client_overrides` in the Codex entry of ignored `agents.json`:
+`"client_overrides": {"<session-id>": "Codex CLI"}` (or `Codex IDE`). Keep the
+entry's existing `name`, `parser` and `globs`; restart the daemon/GUI after editing.
 Mirrored Codex rollouts are deduplicated by session ID: CLI content wins for
 repeated/conflicting messages, while unique IDE continuations remain included.
 This applies to archives, session lists and the daily view. Source labels describe
 the rollout's origin, not which frontend sent each message in a shared file.
 Cloud-only conversations that are not saved to these files cannot be read.
+
+**ChatGPT desktop chats are not Codex IDE transcripts.** The ChatGPT Chat/Work
+history shown in the desktop sidebar is currently not collected by agentlog.
+Finding three local Codex rollouts does not mean the rest of the ChatGPT history
+has been scanned. [OpenAI's product guide](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
+describes the separate histories. Eligible accounts can use the
+[official data export](https://help.openai.com/en/articles/7260999-exporting-your-chatgpt-history-and-data)
+to obtain chat files; automatic import of that export is not implemented here.
+The local API proxy only captures requests explicitly sent through it; installing
+it does not capture a signed-in ChatGPT desktop session.
 
 TRAE's local store is detected, but the version on this machine uses a nonstandard,
 possibly encrypted database format. It is explicitly shown as unsupported;

@@ -293,11 +293,23 @@ python agentlog.py prune --dry-run   # 只查看数量和保留原因，不删�
 Codex 导出到 `agent_logs/codex/`。对话资料库、会话记录的筛选仍统一选择 `codex`，
 Agent 列区分显示 `Codex CLI`、`Codex IDE`；两份副本都贡献独有消息时显示 `Codex CLI + IDE`。
 归档另外保存 `Client` 字段，Agent 和存储目录仍为 `codex`。CodeBuddy 与 WorkBuddy 保持独立。
-来源优先依据会话元数据，例如 `source: vscode` 表示 IDE，即使后端名称是 `codex-tui`；
-来源未知时保留 `codex`，不猜测。仅存在云端、未写入这些本地文件的对话无法自动读取。
+当 `source: vscode` 等 IDE 标记与 `originator: codex-tui` 等 CLI 标记冲突时，无法可靠
+判断实际使用的界面，保留 `codex`；来源未知时也不猜测。用户确认后，可在未纳入版本管理的
+`agents.json` 的 Codex 条目中增加按会话 ID 指定的标签：
+`"client_overrides": {"<会话ID>": "Codex CLI"}`（也可为 `Codex IDE`）。
+保留条目原有的 `name`、`parser`、`globs`，修改后重启后台和界面。
+仅存在云端、未写入这些本地文件的对话无法自动读取。
 CLI 与 IDE 同步的同一 Codex 会话按会话 ID 去重，重复或冲突的消息以 CLI 为准，
 IDE 独有的后续对话仍保留。这个规则同时用于后台归档、会话列表和每日视图。
 来源标签说明会话文件的来源；共用同一文件时，无法据此准确判断每条消息当时使用的界面。
+
+**ChatGPT 桌面客户端的聊天不等于 Codex IDE 会话。** 桌面端侧栏中的 ChatGPT 聊天 / Work
+历史目前尚未接入 agentlog；读到三份 Codex 本地文件不代表其他 ChatGPT 历史已被扫描。
+[OpenAI 产品说明](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
+介绍了这些历史的区别。符合条件的账号可通过
+[官方数据导出](https://help.openai.com/en/articles/7260999-exporting-your-chatgpt-history-and-data)
+获取聊天文件；项目目前尚未实现该导出文件的自动导入。
+本地 API 路由只记录明确发送到它的请求，安装路由不会自动记录已登录的 ChatGPT 桌面聊天。
 
 TRAE 在每日视图中会明确提示当前存储暂不支持，不能将“检测到安装”视为“成功采集”。
 若某软件允许配置自定义 API，可选择使用下文的通用路由记录接入后的新对话。

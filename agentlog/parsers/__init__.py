@@ -69,6 +69,8 @@ def load_agents():
         entry = {"agent": a["name"], "parser": parser, "globs": globs}
         if a.get("source"):
             entry["source"] = a["source"]
+        if isinstance(a.get("client_overrides"), dict):
+            entry["client_overrides"] = a["client_overrides"]
         result.append(entry)
     return result
 
@@ -85,7 +87,7 @@ def iter_transcript_sources(watch):
                 continue
             seen.add(key)
             if watch["parser"] is parse_codex:
-                sid, priority, source = codex_identity(path)
+                sid, priority, source = codex_identity(path, watch.get("client_overrides"))
                 if sid:
                     try:
                         stat = os.stat(path)
@@ -107,7 +109,7 @@ def iter_transcripts(watch):
 
 def parse_transcript(watch, paths):
     if watch["parser"] is parse_codex:
-        return merge_codex_copies(paths)
+        return merge_codex_copies(paths, watch.get("client_overrides"))
     return watch["parser"](paths[0]), ""
 
 

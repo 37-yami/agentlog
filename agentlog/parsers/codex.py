@@ -9,7 +9,7 @@ from ..timeutil import parse_ts
 from ..clients import CODEX_CLI, CODEX_IDE, codex_client_label
 
 
-def codex_identity(path):
+def codex_identity(path, client_overrides=None):
     """Identify mirrored rollouts without parsing the whole conversation.
 
     CLI is authoritative when the same session is present in both CLI and IDE
@@ -32,24 +32,30 @@ def codex_identity(path):
                 source = payload.get("source")
                 source = source.casefold() if isinstance(source, str) else ""
                 originator = str(payload.get("originator") or "").casefold()
+                sid = payload.get("id")
+                override = (client_overrides or {}).get(sid) if isinstance(sid, str) else None
+                cli_origin = originator in ("codex_cli_rs", "codex-tui", "codex_cli")
                 if source in ("cli", "exec", "terminal", "command-line"):
                     priority = 2
                 elif source in ("vscode", "ide", "desktop", "app-server"):
-                    priority = 1
-                elif originator in ("codex_cli_rs", "codex-tui", "codex_cli"):
+                    # Some clients write vscode together with a CLI originator.
+                    # These fields cannot reliably identify the user's frontend.
+                    priority = 0 if cli_origin else 1
+                elif cli_origin:
                     priority = 2
                 else:
                     priority = 0
-                sid = payload.get("id")
+                if override in (CODEX_CLI, CODEX_IDE):
+                    priority = 2 if override == CODEX_CLI else 1
                 return (sid if isinstance(sid, str) else None), priority, source
     except (OSError, AttributeError):
         pass
     return None, 0, ""
 
 
-def codex_client(path):
-    _sid, priority, source = codex_identity(path)
-    if source in ("vscode", "ide", "desktop", "app-server"):
+def codex_client(path, client_overrides=None):
+    _sid, priority, source = codex_identity(path, client_overrides)
+    if priority == 1:
         return CODEX_IDE
     if priority == 2:
         return CODEX_CLI
@@ -124,7 +130,7 @@ def parse_codex(path, _message_ids=None):
             sid, None, start, messages)
 
 
-def merge_codex_copies(paths):
+def merge_codex_copies(paths, client_overrides=None):
     """Prefer CLI for shared messages, retain IDE-only continuations.
 
     Paths arrive in authority order. Stable message IDs align changed copies;
@@ -147,7 +153,7 @@ def merge_codex_copies(paths):
             primary = parsed
             messages, identifiers = list(parsed[4]), ids
             if messages:
-                clients.append(codex_client(path))
+                clients.append(codex_client(path, client_overrides))
             continue
         primary = (primary[0] or parsed[0], primary[1] or parsed[1], primary[2] or parsed[2],
                    primary[3] or parsed[3], primary[4])
@@ -176,7 +182,7 @@ def merge_codex_copies(paths):
         if extra:
             messages.extend(incoming[i] for i in extra)
             identifiers.extend(ids[i] for i in extra)
-            clients.append(codex_client(path))
+            clients.append(codex_client(path, client_overrides))
             ordered = sorted(zip(messages, identifiers), key=lambda pair: (pair[0][0] is None, pair[0][0]))
             messages, identifiers = map(list, zip(*ordered))
     if primary is None:

@@ -8,6 +8,9 @@ exports/
 *.state.json
 agentlog.pid
 agentlog.lock
+agentlog.log.lock
+agentlog.state.json.lock
+agentlog.log.*
 agentlog_gui.json
 
 # Python

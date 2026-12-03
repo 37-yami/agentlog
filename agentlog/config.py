@@ -17,6 +17,8 @@ DROP_PRE_TOOL_ASSISTANT = True
 IGNORE_DIR_PARTS = {"subagents"}
 STATE_FILE = os.path.join(HERE, "agentlog.state.json")
 LOG_FILE = os.path.join(HERE, "agentlog.log")
+LOG_MAX_BYTES = 2 * 1024 * 1024
+LOG_BACKUP_COUNT = 3
 PID_FILE = os.path.join(HERE, "agentlog.pid")
 # Output formats: list of formats to generate (e.g. ["txt", "md", "json"]).
 # Mutable run-time option - read it as config.OUTPUT_FORMATS (module
@@ -27,10 +29,8 @@ OUTPUT_FORMATS = ["md"]
 INCLUDE_THINKING = False
 # Subfolder for files with thinking content
 THINKING_DIR = "_thinking"
-# Auto-prune: conversation groups with fewer messages than MIN_MESSAGES are
-# not exported (and their old export files are removed) once their newest
-# message is older than PRUNE_AFTER_HOURS. The age guard protects fresh /
-# ongoing conversations. Mutable via AGENTLOG_MIN_MSGS / AGENTLOG_PRUNE_HOURS.
+# Manual prune defaults: at most MIN_MESSAGES, with the newest message older
+# than PRUNE_AFTER_HOURS. Nothing is removed automatically.
 MIN_MESSAGES = int(os.environ.get("AGENTLOG_MIN_MSGS", "5"))
 PRUNE_AFTER_HOURS = float(os.environ.get("AGENTLOG_PRUNE_HOURS", "24"))
 

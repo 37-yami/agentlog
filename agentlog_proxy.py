@@ -32,6 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from agentlog.extract import extract_text
+from agentlog.diagnostics import write_log
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CAPTURE_DIR = os.path.join(HERE, "capture")
@@ -184,8 +185,10 @@ def record_turn(agent, cwd, user_text, assistant_text, model, minor):
         with _write_lock:
             with open(os.path.join(adir, day + ".jsonl"), "a", encoding="utf-8") as fh:
                 fh.write(line)
+        write_log("[capture-write] agent=%s cwd=%s user_chars=%d assistant_chars=%d" % (
+            agent, cwd or "(unknown)", len(user_text), len(assistant_text)))
     except OSError:
-        pass
+        write_log("[capture-write-error] agent=" + agent, "ERROR", exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +456,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         try:
             agent, target, fwd_path, route_cwd = self._upstream_and_path()
         except (ValueError, TypeError) as exc:
+            write_log("[proxy-route-error] " + str(exc), "ERROR")
             self.close_connection = True
             self._respond_error(400, "agentlog proxy: " + str(exc))
             return
@@ -516,11 +520,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
             if "conn" in locals():
                 conn.close()
             self._respond_error(502, "agentlog proxy: upstream error: " + str(e))
+            write_log("[proxy-upstream-error] agent=" + agent, "ERROR", exc_info=True)
             return
 
         # Failed upstream calls are retried by many CLIs; do not log them as Q/A.
         if not 200 <= resp.status < 300:
             rec = None
+            write_log("[proxy-response] agent=%s status=%s method=%s path=%s" % (
+                agent, resp.status, self.command, urlsplit(fwd_path).path), "WARNING")
 
         # --- relay response (recording when applicable) ---
         resp_headers = [(k, v) for k, v in resp.getheaders()

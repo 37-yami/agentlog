@@ -2,6 +2,8 @@
 import json
 import os
 import time
+import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from . import config
@@ -13,34 +15,66 @@ from .extract import clean_title, first_user_title, is_probe
 from .opencode_db import ingest_opencode_db
 from .parsers import AGENTS, iter_transcripts
 from .timeutil import fmt, path_tail
+from .diagnostics import write_log
+from .runtime_lock import file_lock
 
 
-def log(msg):
-    line = f"{fmt(datetime.now(timezone.utc) + config.BJ)} {msg}\n"
-    try:
-        with open(LOG_FILE, "a", encoding="utf-8") as fh:
-            fh.write(line)
-    except OSError:
-        pass
+def log(msg, level="INFO", exc_info=False):
+    write_log(msg, level=level, exc_info=exc_info)
 
 
 def load_state():
     try:
         with open(STATE_FILE, encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, json.JSONDecodeError):
+            value = json.load(fh)
+            if not isinstance(value, dict):
+                raise ValueError("state must be an object")
+            return value
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        log("[state] unable to read state", "ERROR", exc_info=True)
         return {}
 
 
 def save_state(state):
+    temporary = None
     try:
-        with open(STATE_FILE, "w", encoding="utf-8") as fh:
+        with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(STATE_FILE), prefix=".agentlog-state-",
+                                         encoding="utf-8", delete=False) as fh:
+            temporary = fh.name
             json.dump(state, fh)
+        os.replace(temporary, STATE_FILE)
     except OSError:
-        pass
+        log("[state] unable to save state", "ERROR", exc_info=True)
+        raise
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.remove(temporary)
 
 
-def collect_jsonl_groups(watch):
+@contextmanager
+def state_transaction():
+    with file_lock(STATE_FILE + ".lock"):
+        yield
+
+
+def scan_and_save(reset=False):
+    """Read fresh state under the same lock used by manual cleanup.
+
+    A daemon must not overwrite a GUI's prune markers with its old in-memory
+    snapshot. Format changes invalidate render caches but keep prune markers.
+    """
+    with state_transaction():
+        state = load_state()
+        if reset:
+            state = {key: value for key, value in state.items()
+                     if isinstance(value, dict) and value.get("pruned")}
+        scan_once(state)
+        save_state(state)
+
+
+def collect_jsonl_groups(watch, errors=None):
     """Collect one agent's JSONL transcripts into conversation groups:
     (cwd, title) -> {"msgs": [deduped, chronological], "start", "mtime"}.
 
@@ -51,11 +85,15 @@ def collect_jsonl_groups(watch):
         try:
             st = os.stat(path)
         except OSError:
+            if errors is not None:
+                errors.append(path)
             continue
         try:
             cwd, sid, title, start, msgs = watch["parser"](path)
         except Exception as e:
-            log(f"[parse-error] {path}: {e}")
+            log(f"[parse-error] {path}: {e}", "ERROR", exc_info=True)
+            if errors is not None:
+                errors.append(path)
             continue
         cwd = norm_cwd(cwd)
         if not cwd or not msgs:
@@ -154,14 +192,14 @@ def scan_once(state):
 def run_loop():
     log("daemon started")
     start_proxy_thread()
-    state = load_state()
     try:
         while True:
-            scan_once(state)
-            save_state(state)
+            try:
+                scan_and_save()
+            except Exception:
+                log("[scan] scan cycle failed", "ERROR", exc_info=True)
             time.sleep(POLL_SECONDS)
     except KeyboardInterrupt:
         pass
     finally:
-        save_state(state)
         log("daemon stopped")

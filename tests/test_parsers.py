@@ -42,6 +42,32 @@ class TestParseClaude(unittest.TestCase):
 
 
 class TestParseCodebuddy(unittest.TestCase):
+    def test_internal_notifications_filtered_but_real_english_and_mixed_text_kept(self):
+        noise = [
+            '<system-reminder data-role="command-caveat">Caveat: local command</system-reminder>',
+            '<command-name>/model</command-name><command-args>high</command-args>',
+            '<local-command-stdout>Switched model</local-command-stdout>',
+            '<system-reminder data-role="error-recovery">Tool Not Found</system-reminder>',
+            '<task-notification><status>completed</status>background output</task-notification>'
+            'Use the TaskOutput tool to retrieve unread output. [SYSTEM NOTIFICATION - NOT USER INPUT]',
+        ]
+        rows = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}],
+                 "cwd": "E:/p", "sessionId": "s", "timestamp": 1760000000000} for text in noise]
+        rows.extend([
+            {"type": "message", "role": "user", "content": "Please explain the algorithm.", "timestamp": 1760000000001},
+            {"type": "message", "role": "user", "content": noise[0] + "\n真实问题", "timestamp": 1760000000002},
+            {"type": "message", "role": "user", "content": 'Explain <command-name>/model</command-name> in English.', "timestamp": 1760000000003},
+            {"type": "message", "role": "assistant", "content": "Answer in English.", "timestamp": 1760000000004},
+            {"type": "message", "role": "user", "content": "meta injection", "isMeta": True},
+        ])
+        p = write_jsonl(rows)
+        try:
+            messages = parse_codebuddy(p)[4]
+            self.assertEqual([m[2] for m in messages], ["Please explain the algorithm.", "真实问题",
+                             'Explain <command-name>/model</command-name> in English.', "Answer in English."])
+        finally:
+            os.remove(p)
+
     def test_ai_title(self):
         p = write_jsonl([
             {"type": "ai-title", "aiTitle": "Analyze project", "cwd": "E:\\p",

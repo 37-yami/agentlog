@@ -92,9 +92,26 @@ def _read_session_v2_messages(con, sid):
     user text and assistant content parts are embedded in the message JSON."""
     msgs = []
     cur2 = con.cursor()
-    cur2.execute("SELECT type, data, time_created FROM session_message "
+    # Newer builds normalize assistant content into session_part and leave
+    # content=[] in session_message. Older v2 databases embed content inline.
+    parts = {}
+    try:
+        for mid, ptype, pdata in con.execute(
+                "SELECT message_id, type, data FROM session_part "
+                "WHERE session_id=? ORDER BY message_id, ordinal", (sid,)):
+            try:
+                part = json.loads(pdata)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(part, dict):
+                part.setdefault("type", ptype)
+                parts.setdefault(mid, []).append(part)
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            raise
+    cur2.execute("SELECT id, type, data, time_created FROM session_message "
                  "WHERE session_id=? ORDER BY seq ASC", (sid,))
-    for mtype, mdata, mtc in cur2.fetchall():
+    for mid, mtype, mdata, mtc in cur2.fetchall():
         if mtype not in ("user", "assistant"):
             continue
         try:
@@ -109,7 +126,9 @@ def _read_session_v2_messages(con, sid):
             if t:
                 chunks.append(t)
         else:
-            for p in m.get("content") or []:
+            # Prefer the authoritative part table when both representations
+            # exist during migration; never concatenate both copies.
+            for p in parts.get(mid, m.get("content") or []):
                 if not isinstance(p, dict):
                     continue
                 ptype = p.get("type")

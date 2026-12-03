@@ -8,7 +8,7 @@ import unittest
 
 from agentlog import config
 from agentlog.capture import covered_key
-from agentlog.opencode_db import ingest_opencode_db
+from agentlog.opencode_db import ingest_opencode_db, _read_session_v2_messages
 
 CWD = "E:/lab/proj"  # forward slashes on purpose: must normalize
 
@@ -42,6 +42,46 @@ def _add_message(con, sid, mid, role, text, ts, tool=False):
 
 
 class TestIngestOpencodeDb(unittest.TestCase):
+    def test_v2_assistant_parts_moved_out_of_message_json(self):
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        con.executescript("""
+            CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT,
+                                          seq INTEGER, time_created INTEGER, data TEXT);
+            CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER,
+                                       type TEXT, data TEXT);
+        """)
+        rows = [("u", "user", {"text": "question"}),
+                ("a-tool", "assistant", {"content": [], "finish": "tool-calls"}),
+                ("a", "assistant", {"content": [], "finish": "stop"}),
+                ("migrating", "assistant", {"content": [{"type": "text", "text": "stale inline copy"}]}),
+                ("old-inline", "assistant", {"content": [{"type": "text", "text": "older answer"}]})]
+        for i, (mid, role, data) in enumerate(rows):
+            con.execute("INSERT INTO session_message VALUES (?,?,?,?,?,?)",
+                        (mid, "s", role, i, 1000 + i, json.dumps(data)))
+        for mid, ordinal, kind, data in [
+                ("a-tool", 0, "text", {"type": "text", "text": "I will inspect files"}),
+                ("a-tool", 1, "tool", {"type": "tool", "state": {"input": "secret tool"}}),
+                ("a", 0, "reasoning", {"type": "reasoning", "text": "private reasoning"}),
+                ("a", 2, "text", {"type": "text", "text": "second part"}),
+                ("a", 1, "text", {"type": "text", "text": "first part"}),
+                ("migrating", 0, "text", {"type": "text", "text": "authoritative answer"})]:
+            con.execute("INSERT INTO session_part VALUES (?,?,?,?,?)",
+                        (mid, "s", ordinal, kind, json.dumps(data)))
+        messages = _read_session_v2_messages(con, "s")
+        self.assertEqual([(m[1], m[2]) for m in messages], [("user", "question"),
+                         ("assistant", "first part\nsecond part"),
+                         ("assistant", "authoritative answer"), ("assistant", "older answer")])
+        self.assertNotIn("secret tool", str(messages))
+
+    def test_older_v2_inline_content_without_parts_table(self):
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        con.execute("CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT)")
+        con.execute("INSERT INTO session_message VALUES (?,?,?,?,?,?)",
+                    ("a", "s", "assistant", 0, 1000, json.dumps({"content": [{"type": "text", "text": "inline answer"}]})))
+        self.assertEqual(_read_session_v2_messages(con, "s")[0][2], "inline answer")
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="agoc_")
         self.db = os.path.join(self.tmp, "oc.db")

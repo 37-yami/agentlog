@@ -315,12 +315,19 @@ tab, using a `YYYY-MM-DD` date field.
 - Dates use actual message timestamps in Beijing time (UTC+8), never file mtime
   or the conversation's start date. Cross-day chats show only that day's messages.
 - Undated messages are omitted with a read warning; dates are never guessed.
-- Native conversations take precedence for that project/day; proxy capture fills
-  projects without native messages, avoiding duplicate views of the same chat.
+- API capture takes precedence for matching Q/A content. Native transcripts fill
+  uncaptured turns (including free models, subscription credits and older history).
+  Matching preserves native session boundaries and message times across midnight;
+  repeated short questions are matched to their nearest native timestamp.
 - Export the whole day, one agent, or one conversation as Markdown, TXT or JSON.
   Exports include project/source metadata and user/assistant text, without
   reasoning or tool payloads. No automatic summary is generated.
 - Original sources are read directly, including short sessions without exports.
+- Select a conversation to see the exact day's time range and switch its other
+  active dates. Original files remain complete and are never split or rewritten.
+- Double-click a conversation or use **Open full conversation** for its complete
+  archive; **Original source** opens JSONL files, or the containing directory for
+  OpenCode's SQLite store. Each selection labels its capture channel.
 
 ```bash
 python agentlog.py daily
@@ -333,6 +340,30 @@ Restart the daemon after updating. Exit and reopen an existing GUI to load the
 new navigation entry.
 
 ## Local routing proxy
+
+### Is Magpie required?
+
+**No. Magpie is optional and is not an agentlog dependency.** Choose any of:
+
+The optional model gateway referenced here is [yetone/magpie](https://github.com/yetone/magpie).
+See that repository for installation and gateway configuration. agentlog does not
+bundle or automatically install Magpie.
+
+- **Native transcripts only:** supported CLIs/IDEs are read from local JSONL or
+  SQLite, without changing API settings. This works for subscription/credit-based
+  tools such as CodeBuddy too.
+- **Direct API:** use a base URL such as
+  `http://127.0.0.1:8765/my-cli/api.example.com/v1`, keeping the original API key
+  and model. agentlog forwards to that provider directly.
+- **Existing gateway:** optionally chain Magpie or another local/remote gateway
+  behind agentlog. The gateway must support the client's API protocol; agentlog
+  does not convert protocols.
+
+Magpie hosts/ports in examples are placeholders, not requirements. Machine-specific
+upstreams live in ignored `routes.json` or the user's CLI configuration; credentials
+are not committed. A running proxy does not automatically route every installed
+app: configure each API endpoint explicitly. Native logs fill uncaptured turns;
+past network requests cannot be recovered retroactively.
 
 The daemon starts a local HTTP reverse proxy on `127.0.0.1:8765`. It supports
 **any agent name**, without registering a parser, when the CLI can use a custom
@@ -422,14 +453,21 @@ projects should send the current directory per request or use native transcripts
 
 Captured turns are stored in `capture/<agent>/<YYYYMMDD>.jsonl`, then exported
 under `agent_logs/<agent>/` on the next scan. Capture aggregates by `(agent, cwd)`
-across days. For projects covered by capture, native exports are suppressed;
-remove the corresponding capture data to resume native ingestion. The daemon
+across days, retaining native-only questions/answers in the same full archive.
+Matching duplicates prefer API content. Separate native exports are suppressed
+for covered projects; remove the capture data to resume native-only ingestion. The daemon
 must stay running while a CLI uses its proxy. Set `AGENTLOG_PROXY=0` to disable
 it, or `AGENTLOG_PROXY_PORT` to change the port.
 
 Protocol references: [OpenAI streaming](https://developers.openai.com/api/docs/guides/streaming-responses),
 [Codex provider configuration](https://developers.openai.com/codex/config-reference),
 [Gemini generateContent](https://ai.google.dev/api/generate-content).
+
+CodeBuddy/WorkBuddy internal command notices, model-switch messages, tool retries
+and background-task notifications are filtered by their explicit markers, without
+discarding real English conversation. OpenCode supports legacy `message/part`,
+inline v2 `session_message.content`, and normalized `session_part` content. Tool
+steps are not final answers; failures without a final reply are not fabricated.
 
 ## Files
 

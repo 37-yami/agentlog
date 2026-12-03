@@ -16,6 +16,16 @@ GUI_CFG = os.path.join(HERE, "agentlog_gui.json")
 LANG = "zh"
 
 EN = {
+    "打开完整记录": "Open full conversation",
+    "原始记录": "Original source",
+    "会话日期": "Conversation dates",
+    "选中一段对话，可打开完整记录及查看其他日期片段。": "Select a conversation to open its full record or view another day's segment.",
+    "双击打开完整记录": "Double-click to open the full conversation",
+    "API 路由优先，本地日志补漏": "API capture preferred, native logs fill gaps",
+    "本地日志采集": "Native transcript capture",
+    "本日片段：": "This day's segment: ",
+    "当天无回答记录": "No assistant reply recorded on this date",
+    "完整归档暂未生成，请先立即扫描。": "No full archive yet. Run Scan now first.",
     "每日对话": "Daily conversations",
     "选择日期，回顾当天与各个 Agent 的对话。": "Choose a date to review conversations with each agent.",
     "选择日期": "Select date",

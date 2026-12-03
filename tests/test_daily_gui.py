@@ -5,7 +5,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 
 HAS_QT = importlib.util.find_spec("PyQt6") is not None
 if HAS_QT:
@@ -94,6 +94,33 @@ class TestDailyGUI(unittest.TestCase):
         self.assertFalse(self.page.export_button.isEnabled())
         self.jobs[-1][2]((self.report(), []))
         self.assertNotEqual(self.page.report.day, old_report.day)
+
+    def test_source_links_double_click_and_conversation_date_switch(self):
+        day = self.page.date.date().toString("yyyy-MM-dd")
+        previous = self.page.date.date().addDays(-1).toString("yyyy-MM-dd")
+        raw = Path(self.tmp.name) / "native.jsonl"
+        raw.write_text("raw source", encoding="utf-8")
+        archive = Path(self.tmp.name) / "codex" / "p-Task one.md"
+        archive.parent.mkdir()
+        archive.write_text("complete cross-day conversation", encoding="utf-8")
+        c = self.report().conversations[0]
+        from dataclasses import replace
+        c = replace(c, source_files=(str(raw),), active_dates=(previous, day))
+        self.window.navigate(3)
+        self.jobs[-1][2]((DayReport(day, (c,)), []))
+        child = self.page.tree.topLevelItem(0).child(0)
+        self.page.tree.setCurrentItem(child)
+        self.window.open_path = MagicMock()
+        self.page.tree.itemDoubleClicked.emit(child, 0)
+        self.window.open_path.assert_called_once_with(str(archive))
+        self.page.open_raw()
+        self.window.open_path.assert_called_with(str(raw))
+        self.assertEqual(self.page.conversation_dates.count(), 2)
+        self.page.conversation_dates.setCurrentText(previous)
+        self.assertEqual(self.page.date.date().toString("yyyy-MM-dd"), previous)
+        self.assertIsNone(self.page.report)
+        self.jobs[-1][2]((DayReport(previous, (c,)), []))
+        self.assertIsNotNone(self.page.tree.currentItem().parent())
 
 
 if __name__ == "__main__":

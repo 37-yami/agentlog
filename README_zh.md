@@ -281,10 +281,14 @@ TRAE 在每日视图中会明确提示当前存储暂不支持，不能将“检
 
 - 按消息的实际时间归入北京时间（UTC+8）日期，不按文件修改时间或会话开始日期筛选。
 - 跨天会话只显示所选日期的消息；没有时间戳的消息不会猜测日期，会在读取提示中说明。
-- 同一天优先使用本地会话保留对话边界，没有本地消息的项目再使用代理记录，避免双份展示。
+- 优先使用路由捕获的问答内容，本地日志补入未经过代理的对话（例如 OpenCode 免费模型、CodeBuddy 积分会话和接入前历史）。
+  匹配到同一问答时去重，并用原生会话的分组和消息时间保持跨天日期准确；重复短提问按时间就近匹配。
 - 支持导出全天、某个 Agent 或某段会话，格式为 Markdown、TXT、JSON。
 - 导出保留日期、Agent、项目、来源、提问和回答；不自动生成总结，也不导出推理或工具载荷。
 - 每日视图直接读取原始会话，即使某个短会话没有生成归档文件，也可以在这里回顾。
+- 选中会话后可查看“本日片段”时间范围，用“会话日期”切换同一会话的其他日期；源文件保持完整，不会被切碎或改写。
+- 双击会话或点击“打开完整记录”进入完整归档；“原始记录”打开 JSONL 等原始文件。OpenCode 原文存于 SQLite，“原始记录”打开数据库所在目录。
+- 每段会话会标明本地采集或路由优先，避免把“代理已启动”误认为“所有软件已经接入代理”。
 
 命令行也可以查看和导出：
 
@@ -298,6 +302,23 @@ python agentlog.py daily --date 2026-12-03 -f json --output exports/daily/2026-1
 更新代码后重启后台进程；已经打开的 GUI 需要退出后重新启动，才能看到新入口。
 
 ## 本地路由代理
+
+### 是否需要 Magpie？
+
+**不需要。Magpie 不是依赖，也不需要安装它才能使用 agentlog。**
+
+本文提到的 Magpie 是可选的本地模型网关：[yetone/magpie](https://github.com/yetone/magpie)。
+安装、模型接入和网关配置请参考它的仓库文档；agentlog 不会自动安装或内置 Magpie。
+
+- **只读取本地日志**：受支持的 CLI / IDE 直接采集现有 JSONL / SQLite，不需要改 API 地址，适用于 CodeBuddy 自带积分等情况。
+- **直连模型 API**：把 CLI 的 base URL 指向 agentlog，由 agentlog 转发到原 API。
+  例如 OpenAI 兼容接口可用 `http://127.0.0.1:8765/my-cli/api.example.com/v1`，保留原有 API 密钥和模型名。
+- **已有网关**：可以选择串接 Magpie、其他本地网关或远端转发服务。只有使用该网关的用户才需要填写它的地址和端口。
+  例如 OpenCode → agentlog → 可选网关 → 模型 API。网关还需支持 CLI 所用协议，agentlog 不负责协议转换。
+
+下文所有 Magpie 地址都是示例，不代表固定端口或必须组件。机器专属配置存放在本地忽略的 `routes.json` 或用户自己的 CLI 配置中，仓库不会携带你的密钥。
+后台代理启动只代表可以接收请求；还需要把对应 CLI 的地址指向它，才能记录未来的 API 对话。
+没有经过代理的调用继续由本地日志补漏；路由不能追溯采集接入前的网络请求。
 
 守护进程启动时会在 `127.0.0.1:8765` 启动 HTTP 反向代理。代理按 **API 协议**
 识别问答，支持任意 agent 名称，不需要为每个 CLI 编写解析器：
@@ -379,14 +400,22 @@ Codex 已有专用的原生日志解析器，读取 `session_meta`、`response_i
 或直接使用原生日志。
 
 原始问答写到 `capture/<agent>/<YYYYMMDD>.jsonl`，下一轮扫描导出到
-`agent_logs/<agent>/`。capture 按 `(agent, 项目路径)` 跨天合并；覆盖到的项目会抑制
-同一 agent 的原生日志导出，删除对应 capture 数据即可恢复。
+`agent_logs/<agent>/`。capture 按 `(agent, 项目路径)` 跨天合并，并合入本地日志中未经过代理的问答；
+匹配的重复项以路由内容为准。已覆盖项目使用这一份完整归档，避免再生成一份重复的原生导出。
+删除对应 capture 数据即可恢复仅本地采集。
 接入代理的 CLI 需要守护进程持续运行；可用 `AGENTLOG_PROXY=0` 关闭代理，
 用 `AGENTLOG_PROXY_PORT` 修改端口。
 
 协议参考：[OpenAI 流式响应](https://developers.openai.com/api/docs/guides/streaming-responses)、
 [Codex provider 配置](https://developers.openai.com/codex/config-reference)、
 [Gemini generateContent](https://ai.google.dev/api/generate-content)。
+
+### 解析兼容说明
+
+CodeBuddy / WorkBuddy 会以 `user` 角色保存本地命令提示、模型切换通知、工具重试和后台任务通知。
+这些有明确标记的内部消息会被过滤，正常英文提问和回答仍保留。
+OpenCode 同时兼容旧 `message/part`、内嵌 `content` 的 `session_message`，以及正文独立存于
+`session_part` 的新版格式。工具步骤不作为最终回答；若会话确实因报错或限额而没有最终回复，不会编造回复。
 
 ## 文件说明
 

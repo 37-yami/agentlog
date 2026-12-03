@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from agentlog import config
 from agentlog.capture import CAPTURE_DIR, covered_key, ingest_capture, norm_cwd
@@ -23,6 +24,9 @@ class TestCapture(unittest.TestCase):
         cap._capture_cache.clear()
         config.OUTPUT_ROOT = os.path.join(self.tmp, "out")
         self.cap = cap
+        registry = patch("agentlog.daily.load_agents", return_value=[])
+        registry.start()
+        self.addCleanup(registry.stop)
 
     def tearDown(self):
         self.cap.CAPTURE_DIR = self.old_cap
@@ -77,6 +81,34 @@ class TestCapture(unittest.TestCase):
         else:
             self.assertEqual(norm_cwd("/home/u/proj/"), "/home/u/proj")
             self.assertEqual(norm_cwd("E:/a/b"), "E:/a/b")
+
+    def test_routed_archive_keeps_native_free_model_turns(self):
+        from agentlog.parsers import parse_claude
+        path = os.path.join(self.tmp, "native.jsonl")
+        rows = [dict(type=role, timestamp=ts, cwd="E:/lab/proj", sessionId="s",
+                     message={"role": role, "content": text}) for ts, role, text in [
+            ("2026-11-01T10:00:00Z", "user", "API question"),
+            ("2026-11-01T10:01:00Z", "assistant", "native duplicate answer"),
+            ("2026-11-01T11:00:00Z", "user", "free-model question"),
+            ("2026-11-01T11:01:00Z", "assistant", "free-model answer")]]
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(json.dumps(row) for row in rows))
+        d = os.path.join(self.cap.CAPTURE_DIR, "claude")
+        os.makedirs(d)
+        raw = os.path.join(d, "20261101.jsonl")
+        with open(raw, "w", encoding="utf-8") as fh:
+            fh.write(self._turn("d", "2026-11-01T10:01:05Z", "API question", "preferred API answer"))
+        watch = {"agent": "claude", "parser": parse_claude, "globs": [path]}
+        with patch("agentlog.daily.load_agents", return_value=[watch]):
+            ingest_capture({})
+        with open(os.path.join(config.OUTPUT_ROOT, "claude", "lab-proj.md"), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("preferred API answer", text)
+        self.assertNotIn("native duplicate answer", text)
+        self.assertIn("free-model question", text)
+        self.assertIn("free-model answer", text)
+        group = next(iter(self.cap.collect_capture_groups().values()))
+        self.assertEqual(group["source_files"], [os.path.abspath(raw)])
 
 
 if __name__ == "__main__":

@@ -196,6 +196,21 @@ class TestProxy(unittest.TestCase):
             conn.close()
         self.record.assert_not_called()
 
+    def test_intermediate_tool_steps_are_forwarded_without_qa_capture(self):
+        cases = [
+            ("/v1/chat/completions", {"choices": [{"finish_reason": "tool_calls", "message": {
+                "content": "I will inspect files", "tool_calls": [{"id": "t"}]}}]}),
+            ("/v1/messages", {"stop_reason": "tool_use", "content": [
+                {"type": "text", "text": "I will inspect files"}, {"type": "tool_use"}]}),
+            ("/v1/responses", {"output": [{"type": "function_call", "name": "shell"}]}),
+        ]
+        for path, reply in cases:
+            self.request("/new-cli" + path, {"input": "question"}, reply)
+        self.record.assert_not_called()
+        stream = proxy._OpenAIStream()
+        stream.feed_event({"choices": [{"delta": {"tool_calls": [{"id": "t"}]}}]})
+        self.assertTrue(stream.tool_turn)
+
 
 if __name__ == "__main__":
     unittest.main()

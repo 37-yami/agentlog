@@ -85,13 +85,14 @@ def collect_capture_groups():
                             ts = parse_ts(ev.get("ts"))
                             if ts is None:
                                 continue
-                            g = groups.setdefault(cwd, {"msgs": [], "n": 0})
+                            g = groups.setdefault(cwd, {"msgs": [], "n": 0, "turns": []})
                             u = (ev.get("user") or "").strip()
                             a = (ev.get("assistant") or "").strip()
                             if u:
                                 g["msgs"].append((ts, "user", u, ""))
                             if a:
                                 g["msgs"].append((ts, "assistant", a, ""))
+                            g["turns"].append({"ts": ts, "user": u, "assistant": a})
                             g["n"] += 1
                 except OSError:
                     continue
@@ -101,8 +102,11 @@ def collect_capture_groups():
                     continue
                 ck = covered_key(agent_name, cwd)
                 p = agg.setdefault(ck, {"agent": agent_name, "cwd": cwd,
-                                        "msgs": [], "n": 0, "mtime": 0.0})
+                                        "msgs": [], "n": 0, "mtime": 0.0,
+                                        "source_files": [], "turns": []})
+                p["source_files"].append(os.path.abspath(full))
                 p["msgs"].extend(g["msgs"])
+                p["turns"].extend(g["turns"])
                 p["n"] += g["n"]
                 p["mtime"] = max(p["mtime"], st.st_mtime)
     for p in agg.values():
@@ -120,11 +124,30 @@ def ingest_capture(state):
     # Rebuild the covered set from what capture data actually shows (stale
     # markers disappear automatically once data is deleted).
     state["_capture_covered"] = {ck: True for ck in agg}
+    # A routed project can also contain uncaptured turns (free models,
+    # subscription clients, pre-routing history). Merge those rather than
+    # replacing the entire project's history with API captures.
+    histories = {}
+    if agg:
+        from .daily import collect_history
+        histories = {agent: collect_history(agent) for agent in {p["agent"] for p in agg.values()}}
     # One merged export per (agent, cwd).
     for ck, p in agg.items():
         if not p["msgs"] or p["n"] == 0:
             continue
-        write_export(p["agent"], p["cwd"], None, p["msgs"][0][0], p["msgs"],
-                     "capture:" + ck, p["mtime"], p["n"], state,
+        conversations = [c for c in histories[p["agent"]].conversations
+                         if covered_key(c.agent, c.cwd) == ck]
+        messages = {(m[0], m[1], m[2]): m for c in conversations for m in c.messages}
+        messages = sorted(messages.values(), key=lambda m: m[0]) or p["msgs"]
+        mtime = p["mtime"]
+        for c in conversations:
+            for path in c.source_files:
+                for full in (path, path + "-wal"):
+                    try:
+                        mtime = max(mtime, os.stat(full).st_mtime)
+                    except OSError:
+                        pass
+        write_export(p["agent"], p["cwd"], None, messages[0][0], messages,
+                     "capture:" + ck, mtime, len(messages), state,
                      include_thinking=config.INCLUDE_THINKING,
                      output_formats=config.OUTPUT_FORMATS)

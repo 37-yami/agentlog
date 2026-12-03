@@ -205,7 +205,8 @@ def collect_opencode_groups():
             if not gtitle:
                 continue
             g = groups.setdefault((cwd, gtitle),
-                                  {"msgs": [], "tupdate": 0, "tcreate": None})
+                                  {"msgs": [], "tupdate": 0, "tcreate": None,
+                                   "source_files": [os.path.abspath(dbp)]})
             g["msgs"].extend(msgs)
             g["tupdate"] = max(g["tupdate"], tupdate or tcreate or 0)
             if tcreate and (g["tcreate"] is None or tcreate < g["tcreate"]):
@@ -247,4 +248,6 @@ def ingest_opencode_db(watch, state):
                      output_formats=config.OUTPUT_FORMATS)
         keep.setdefault(cwd, set()).add(stem)
     for cwd in {c for (c, _t) in groups}:
+        if covered_key(agent, cwd) in state.get("_capture_covered", {}):
+            continue
         cleanup_exports(agent, cwd, keep.get(cwd, set()), log=log)

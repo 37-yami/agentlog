@@ -15,7 +15,7 @@ from .extract import clean_title, first_user_title
 from .opencode_db import collect_opencode_groups
 from .parsers import iter_transcripts, load_agents
 from .parsers.codex import codex_identity
-from .timeutil import fmt
+from .timeutil import fmt, path_tail
 
 
 @dataclass(frozen=True)
@@ -26,6 +26,36 @@ class DayConversation:
     session: str
     source: str
     messages: tuple
+    source_files: tuple = ()
+    active_dates: tuple = ()
+
+    @property
+    def time_range(self):
+        times = [m[0] for m in self.messages if m[0] is not None]
+        return (fmt(min(times)), fmt(max(times))) if times else ("", "")
+
+
+def archive_paths(conversation, output_root=None):
+    """Exact archive lookup; never open another conversation by prefix match."""
+    base = path_tail(conversation.cwd)
+    stems = [base] if conversation.source == "API proxy" else [base + "-" + clean_title(conversation.title)]
+    if conversation.session:
+        sid = conversation.session
+        short = (sid[4:] if sid.startswith("ses_") else sid)[:8]
+        stems.append(base + "-" + short)  # older per-session exports
+    if conversation.source.startswith("API proxy") or covered_key(conversation.agent, conversation.cwd) in collect_capture_groups():
+        stems = [base] + stems  # routed project archives include native fallback turns
+    roots = [Path(output_root or config.OUTPUT_ROOT) / conversation.agent,
+             Path(config.HERE) / "exports" / conversation.agent]
+    paths = []
+    for root in roots:
+        for directory in (root, root / config.THINKING_DIR):
+            for stem in stems:
+                for extension in ("md", "txt", "json"):
+                    path = directory / (stem + "." + extension)
+                    if path.is_file():
+                        paths.append(str(path))
+    return tuple(dict.fromkeys(paths))
 
 
 @dataclass(frozen=True)
@@ -122,12 +152,19 @@ def collect_day(day=None, agent=None):
     selected_day = date.fromisoformat(day)
     if selected_day.isoformat() != day:
         raise ValueError("date must be YYYY-MM-DD")
-    day = selected_day.isoformat()
+    return _collect_report(selected_day, agent)
+
+
+def collect_history(agent=None):
+    """Full merged history, also used by routing exports to retain native turns."""
+    return _collect_report(None, agent)
+
+
+def _collect_report(selected_day, agent):
     conversations, warnings = [], []
     merged = {}
-    native_projects = set()
 
-    def add(name, cwd, title, sid, source, messages):
+    def add(name, cwd, title, sid, source, messages, source_files=()):
         if agent and name != agent:
             return
         cwd = norm_cwd(cwd) or "(unknown)"
@@ -137,15 +174,18 @@ def collect_day(day=None, agent=None):
         if undated:
             warnings.append("%s: %d messages without timestamps omitted" % (name, undated))
         items = [m for m in messages if m[0] is not None
-                 and m[0].date() == selected_day and m[1] in ("user", "assistant") and m[2]]
+                 and m[1] in ("user", "assistant") and m[2]]
         if not items:
             return False
         # Distinct sessions can have the same first question (e.g. "continue").
         # A real session ID takes precedence over the display title.
         key = name, cwd, sid or title
         if key not in merged:
-            merged[key] = [title, sid or "", source, []]
+            merged[key] = [title, sid or "", source, [], set(), set()]
         merged[key][3].extend(items)
+        merged[key][4].update(os.path.abspath(p) for p in source_files)
+        merged[key][5].update(m[0].date().isoformat() for m in messages if m[0] is not None
+                             and m[1] in ("user", "assistant") and m[2])
         return True
 
     try:
@@ -160,32 +200,85 @@ def collect_day(day=None, agent=None):
         if watch.get("source") == "opencode_db":
             try:
                 for (cwd, title), group in collect_opencode_groups().items():
-                    if add(name, cwd, title, "", "OpenCode SQLite", group["msgs"]):
-                        native_projects.add(covered_key(name, cwd))
+                    add(name, cwd, title, "", "OpenCode SQLite", group["msgs"], group.get("source_files", ()))
             except Exception as exc:
                 warnings.append(name + ": " + str(exc))
             continue
         for path in iter_transcripts(watch):
             try:
                 cwd, sid, title, start, messages = watch["parser"](path)
-                if add(name, cwd, title, sid, _origin(name, path), messages):
-                    native_projects.add(covered_key(name, cwd))
+                add(name, cwd, title, sid, _origin(name, path), messages, (path,))
             except Exception as exc:
                 warnings.append(name + ": " + str(exc))
 
-    # Native messages retain conversation boundaries and avoid repeated prompts
-    # from tool-loop API calls. Proxy data fills projects without native messages
-    # on THIS day; routing must not hide native history from earlier days.
-    for key, group in captured.items():
-        if key not in native_projects:
-            add(group["agent"], group["cwd"], "Captured conversation", "", "API proxy", group["msgs"])
+    # Prefer routed Q/A content, using native sessions and message times to
+    # identify the actual conversation/day. Keep native-only (e.g. free-model)
+    # turns instead of suppressing an entire project as soon as routing starts.
+    for group in captured.values():
+        name, cwd = group["agent"], norm_cwd(group["cwd"]) or "(unknown)"
+        if agent and agent != name:
+            continue
+        candidates = [value for key, value in merged.items()
+                      if key[0] == name and covered_key(name, key[1]) == covered_key(name, cwd)
+                      and value[2] != "API proxy"]
+        for turn in _capture_turns(group):
+            ts, user, answer = turn["ts"], turn.get("user", ""), turn.get("assistant", "")
+            matches = [(value, i) for value in candidates for i, m in enumerate(value[3])
+                       if user and m[1] == "user" and _same_text(m[2], user)]
+            if not matches and answer:
+                matches = [(value, i) for value in candidates for i, m in enumerate(value[3])
+                           if m[1] == "assistant" and _same_text(m[2], answer)]
+            if not matches:
+                messages = ([(ts, "user", user, "")] if user else []) + (
+                    [(ts, "assistant", answer, "")] if answer else [])
+                add(name, cwd, "Captured conversation", "", "API proxy", messages,
+                    group.get("source_files", ()))
+                continue
+            value, index = min(matches, key=lambda pair: abs((pair[0][3][pair[1]][0] - ts).total_seconds()))
+            messages = value[3]
+            if messages[index][1] == "user":
+                original = messages[index]
+                messages[index] = original[0], "user", user, ""
+                stop = next((i for i in range(index + 1, len(messages)) if messages[i][1] == "user"), len(messages))
+                answers = [i for i in range(index + 1, stop) if messages[i][1] == "assistant"]
+                if answer:
+                    target = next((i for i in answers if _same_text(messages[i][2], answer)), answers[-1] if answers else None)
+                    if target is None:
+                        messages.insert(stop, (ts, "assistant", answer, ""))
+                    else:
+                        messages[target] = messages[target][0], "assistant", answer, ""
+            elif answer:
+                messages[index] = messages[index][0], "assistant", answer, ""
+            if not value[2].startswith("API proxy"):
+                value[2] = "API proxy + " + value[2]
+            value[4].update(os.path.abspath(p) for p in group.get("source_files", ()))
+            value[5].update(m[0].date().isoformat() for m in messages)
 
-    for (name, cwd, identity), (title, sid, source, messages) in merged.items():
-        unique = {(m[0], m[1], m[2]): m for m in messages}
+    for (name, cwd, identity), (title, sid, source, messages, files, days) in merged.items():
+        unique = {(m[0], m[1], m[2]): m for m in messages if selected_day is None or m[0].date() == selected_day}
+        if not unique:
+            continue
         ordered = tuple(sorted(unique.values(), key=lambda m: m[0]))
-        conversations.append(DayConversation(name, cwd, title, sid, source, ordered))
+        conversations.append(DayConversation(name, cwd, title, sid, source, ordered,
+                                              tuple(sorted(files)), tuple(sorted(days))))
     conversations.sort(key=lambda c: (c.agent, c.messages[0][0], c.title))
-    return DayReport(day, tuple(conversations), tuple(warnings))
+    return DayReport(selected_day.isoformat() if selected_day else "", tuple(conversations), tuple(warnings))
+
+
+def _same_text(left, right):
+    return " ".join(left.split()) == " ".join(right.split())
+
+
+def _capture_turns(group):
+    if "turns" in group:
+        return sorted(group["turns"], key=lambda turn: turn["ts"])
+    turns = []
+    for ts, role, text, _ in group["msgs"]:
+        if role == "assistant" and turns and turns[-1]["ts"] == ts and not turns[-1].get("assistant"):
+            turns[-1]["assistant"] = text
+        else:
+            turns.append({"ts": ts, "user" if role == "user" else "assistant": text})
+    return turns
 
 
 def render_day(report, output_format="md"):
@@ -197,6 +290,7 @@ def render_day(report, output_format="md"):
                            "conversations": [
                                {"agent": c.agent, "project": c.cwd, "title": c.title,
                                 "session": c.session, "source": c.source,
+                                "source_files": list(c.source_files), "active_dates": list(c.active_dates),
                                 "messages": [{"time": fmt(m[0]), "role": m[1], "text": m[2]}
                                              for m in c.messages]}
                                for c in report.conversations]}, ensure_ascii=False, indent=2) + "\n"
@@ -212,6 +306,10 @@ def render_day(report, output_format="md"):
                 continue
             lines.extend([("### " if md else "") + c.title, "Project: " + c.cwd,
                           "Source: " + c.source, "Session: " + c.session, ""])
+            lines.extend(["This day's segment: " + " - ".join(c.time_range),
+                          "Conversation dates: " + ", ".join(c.active_dates or (report.day,)), ""])
+            if c.source_files:
+                lines.extend(["Original files:", *c.source_files, ""])
             for ts, role, text, _thinking in c.messages:
                 lines.extend([("#### " if md else "") + "[" + fmt(ts) + "] " + role, "", text, ""])
     if report.warnings:

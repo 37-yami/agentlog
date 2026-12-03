@@ -195,9 +195,12 @@ class _AnthropicStream(object):
     def __init__(self):
         self.text = []
         self.done = False
+        self.tool_turn = False
 
     def feed_event(self, data):
         etype = data.get("type")
+        if etype == "content_block_start" and (data.get("content_block") or {}).get("type") == "tool_use":
+            self.tool_turn = True
         if etype == "content_block_delta":
             d = data.get("delta") or {}
             if d.get("type") == "text_delta" and d.get("text"):
@@ -213,10 +216,13 @@ class _OpenAIStream(object):
     def __init__(self):
         self.text = []
         self.done = False
+        self.tool_turn = False
 
     def feed_event(self, data):
         if data.get("choices"):
             d = (data["choices"][0] or {}).get("delta") or {}
+            if d.get("tool_calls") or d.get("function_call"):
+                self.tool_turn = True
             if d.get("content"):
                 self.text.append(d["content"])
             if data["choices"][0].get("finish_reason"):
@@ -231,9 +237,12 @@ class _ResponsesStream(object):
         self.parts = {}
         self.final = None
         self.done = False
+        self.tool_turn = False
 
     def feed_event(self, data):
         kind = data.get("type")
+        if kind in ("response.output_item.added", "response.output_item.done"):
+            self.tool_turn = self.tool_turn or (data.get("item") or {}).get("type") in _EXTERNAL_CALL_TYPES
         key = (data.get("output_index", 0), data.get("content_index", 0))
         if kind == "response.output_text.delta":
             self.parts[key] = self.parts.get(key, "") + data.get("delta", "")
@@ -241,6 +250,7 @@ class _ResponsesStream(object):
             self.parts[key] = data.get("text", self.parts.get(key, ""))
         elif kind == "response.completed":
             response = data.get("response") or {}
+            self.tool_turn = self.tool_turn or _tool_response(response)
             if "output" in response or "output_text" in response:
                 self.final = _parse_responses_response(response)
             self.done = True
@@ -254,8 +264,10 @@ class _ResponsesStream(object):
 class _GeminiStream(object):
     def __init__(self):
         self.text = []
+        self.tool_turn = False
 
     def feed_event(self, data):
+        self.tool_turn = self.tool_turn or _tool_response(data)
         self.text.append(_parse_gemini_response(data))
 
     def result(self):
@@ -312,6 +324,29 @@ def _parse_gemini_response(body):
     if not candidates:
         return ""
     return _gemini_text((candidates[0].get("content") or {}).get("parts") or [])
+
+
+_EXTERNAL_CALL_TYPES = {"function_call", "custom_tool_call", "computer_call", "local_shell_call"}
+
+
+def _tool_response(body):
+    """An intermediate tool step is forwarded, but is not a final Q/A turn."""
+    if isinstance(body, list):
+        return any(_tool_response(item) for item in body)
+    if body.get("stop_reason") == "tool_use":
+        return True
+    if any(b.get("type") == "tool_use" for b in body.get("content", []) if isinstance(b, dict)):
+        return True
+    for choice in body.get("choices") or []:
+        message = choice.get("message") or {}
+        if message.get("tool_calls") or message.get("function_call") or choice.get("finish_reason") in ("tool_calls", "function_call"):
+            return True
+    if any(item.get("type") in _EXTERNAL_CALL_TYPES for item in body.get("output", []) if isinstance(item, dict)):
+        return True
+    for candidate in body.get("candidates") or []:
+        if any(part.get("functionCall") for part in (candidate.get("content") or {}).get("parts", [])):
+            return True
+    return False
 
 
 def _protocol(path):
@@ -567,19 +602,24 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self._feed_sse(rec, buf + b"\n\n")  # trailing event w/o separator
         except Exception:
             pass
+        if getattr(rec["parser"], "tool_turn", False):
+            return
         record_turn(agent, rec["cwd"], rec["user"],
                     rec["parser"].result(), rec["model"], rec["minor"])
 
     def _record_buffered(self, agent, rec, fwd_path, data):
         try:
+            body = json.loads(data.decode("utf-8"))
+            if _tool_response(body):
+                return data
             if self._is_anthropic(fwd_path):
-                text = _parse_anthropic_response(json.loads(data.decode("utf-8")))
+                text = _parse_anthropic_response(body)
             elif _protocol(fwd_path) == "responses":
-                text = _parse_responses_response(json.loads(data.decode("utf-8")))
+                text = _parse_responses_response(body)
             elif _protocol(fwd_path) == "gemini":
-                text = _parse_gemini_response(json.loads(data.decode("utf-8")))
+                text = _parse_gemini_response(body)
             else:
-                text = _parse_openai_response(json.loads(data.decode("utf-8")))
+                text = _parse_openai_response(body)
             record_turn(agent, rec["cwd"], rec["user"], text,
                         rec["model"], rec["minor"])
         except Exception:

@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agentlog.capture import covered_key
-from agentlog.daily import collect_day, export_day, render_day, ide_status
+from agentlog.daily import archive_paths, collect_day, export_day, render_day, ide_status
 from agentlog.parsers import parse_claude, parse_codebuddy, parse_codex
 from agentlog.timeutil import parse_ts
 
@@ -54,6 +54,10 @@ class TestDaily(unittest.TestCase):
                          ["Midnight answer", "Today's question", "Last answer today"])
         self.assertEqual(collect_day("2026-12-02").message_count, 1)
         self.assertEqual(collect_day("2026-12-04").message_count, 1)
+        conversation = report.conversations[0]
+        self.assertEqual(conversation.source_files, (str(path.resolve()),))
+        self.assertEqual(conversation.active_dates, ("2026-12-02", "2026-12-03", "2026-12-04"))
+        self.assertEqual(conversation.time_range, ("2026-12-03 00:00:00", "2026-12-03 23:59:59"))
 
     def test_reads_workbuddy_desktop_transcripts(self):
         self.transcript("workbuddy", [
@@ -73,19 +77,52 @@ class TestDaily(unittest.TestCase):
         self.assertNotIn("private", render_day(report))
         self.assertNotIn("tool payload", render_day(report))
 
-    def test_native_history_is_not_hidden_by_proxy_and_native_wins_same_day(self):
+    def test_proxy_content_wins_while_native_only_turns_and_history_remain(self):
         self.transcript("claude", self.claude_rows())
         self.captures.return_value = {covered_key("claude", "E:/project"): {
             "agent": "claude", "cwd": "E:/project", "msgs": [
-                (parse_ts("2026-12-03T01:00:00Z"), "user", "duplicate proxy prompt", "")]},
+                (parse_ts("2026-12-03T15:59:59Z"), "user", "Today's question", ""),
+                (parse_ts("2026-12-03T15:59:59Z"), "assistant", "preferred API answer", "")]},
             covered_key("custom-cli", "E:/another"): {
                 "agent": "custom-cli", "cwd": "E:/another", "msgs": [
                     (parse_ts("2026-12-03T01:00:00Z"), "assistant", "proxy answer", "")]}}
         report = collect_day("2026-12-03")
         self.assertEqual(report.agents, ("claude", "custom-cli"))
         self.assertEqual(report.message_count, 4)
-        self.assertNotIn("duplicate proxy prompt", render_day(report))
+        self.assertIn("preferred API answer", render_day(report))
+        self.assertNotIn("Last answer today", render_day(report))
+        self.assertEqual(sum(m[2] == "Today's question" for c in report.conversations for m in c.messages), 1)
+        self.assertTrue(report.select(agent="claude").conversations[0].source.startswith("API proxy"))
         self.assertEqual(collect_day("2026-12-02").message_count, 1)
+
+    def test_route_response_after_midnight_preserves_original_question_date(self):
+        rows = [dict(type=role, timestamp=ts, cwd="E:/project", sessionId="s1",
+                     message={"role": role, "content": text}) for ts, role, text in [
+            ("2026-12-03T23:59:00+08:00", "user", "late question"),
+            ("2026-12-04T00:01:00+08:00", "assistant", "native answer"),
+            ("2026-12-04T00:05:00+08:00", "user", "free-model question"),
+            ("2026-12-04T00:06:00+08:00", "assistant", "free-model answer")]]
+        self.transcript("opencode", rows)
+        self.captures.return_value = {covered_key("opencode", "E:/project"): {
+            "agent": "opencode", "cwd": "E:/project", "msgs": [
+                (parse_ts("2026-12-04T00:02:00+08:00"), "user", "late question", ""),
+                (parse_ts("2026-12-04T00:02:00+08:00"), "assistant", "API answer", "")]}}
+        yesterday = collect_day("2026-12-03")
+        self.assertEqual(yesterday.message_count, 1)
+        following = collect_day("2026-12-04")
+        self.assertEqual([m[2] for m in following.conversations[0].messages],
+                         ["API answer", "free-model question", "free-model answer"])
+
+    def test_exact_archive_lookup(self):
+        self.transcript("claude", self.claude_rows())
+        conversation = collect_day("2026-12-03").conversations[0]
+        folder = self.root / "archive" / "claude"
+        folder.mkdir(parents=True)
+        correct = folder / "project-Yesterday's question.md"
+        correct.write_text("full multi-day conversation", encoding="utf-8")
+        wrong = folder / "project-Yesterday's question-other.md"
+        wrong.write_text("unrelated conversation", encoding="utf-8")
+        self.assertEqual(archive_paths(conversation, self.root / "archive"), (str(correct),))
 
     def test_exports_scope_and_every_supported_format(self):
         self.transcript("claude", self.claude_rows())

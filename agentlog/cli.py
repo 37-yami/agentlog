@@ -410,6 +410,8 @@ def main():
         cmd_prune(min_messages=args.min_messages, hours=args.hours, dry_run=args.dry_run)
     elif args.action == "logs":
         from .diagnostics import read_log_tail
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         print("Runtime log:", config.LOG_FILE)
         print(read_log_tail(args.lines) or "No runtime log entries yet.")
     elif args.action == "daily":

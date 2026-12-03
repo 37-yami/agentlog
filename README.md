@@ -306,6 +306,8 @@ severity, process ID, export activity, cleanup summaries, proxy status and excep
 tracebacks, without full prompts, answers or authorization headers. At 2 MiB the log
 rotates with up to three backups. Rotation is retried later if an older window still
 holds the file open; new entries are retained.
+Detached console output uses `agentlog.console.log` so long-lived handles do not
+prevent runtime log rotation on Windows.
 
 - Qt: service menu or tray menu -> **View runtime log** (read-only, refresh/open).
 - Classic GUI: **运行日志** button at the bottom.

@@ -23,14 +23,17 @@ _lock_handle = None  # mutex/fcntl handle, kept open for the process lifetime
 def detach_streams():
     """When launched by pythonw (no console), stdout/stderr/stdin are None.
     Redirect them so print()/input() never crash and messages land in the log."""
+    # Keep permanent console handles away from the rotating runtime log.
+    # Windows cannot rename agentlog.log while pythonw holds it open.
+    console_log = os.path.join(HERE, "agentlog.console.log")
     if sys.stdout is None:
         try:
-            sys.stdout = open(LOG_FILE, "a", encoding="utf-8")
+            sys.stdout = open(console_log, "a", encoding="utf-8")
         except Exception:
             sys.stdout = open(os.devnull, "w", encoding="utf-8")
     if sys.stderr is None:
         try:
-            sys.stderr = open(LOG_FILE, "a", encoding="utf-8")
+            sys.stderr = open(console_log, "a", encoding="utf-8")
         except Exception:
             sys.stderr = open(os.devnull, "w", encoding="utf-8")
     if sys.stdin is None:

@@ -51,6 +51,17 @@ class TestDiagnostics(_RuntimeFixture):
         self.assertIn("new entry", read_log_tail())
         self.assertEqual(errors.getvalue(), "")
 
+    def test_pythonw_console_streams_do_not_pin_rotating_runtime_log(self):
+        import sys
+        from agentlog import winapi
+        with patch.object(winapi, "HERE", self.tmp.name), patch.object(sys, "stdout", None), patch.object(sys, "stderr", None):
+            winapi.detach_streams()
+            output, error = sys.stdout, sys.stderr
+            self.assertEqual(Path(output.name).name, "agentlog.console.log")
+            self.assertEqual(Path(error.name).name, "agentlog.console.log")
+        output.close()
+        error.close()
+
 
 class TestRuntimeState(_RuntimeFixture):
     def setUp(self):

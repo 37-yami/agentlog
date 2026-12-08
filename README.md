@@ -360,6 +360,16 @@ to read complete messages for that day, and search project names or message text
 The standard-library classic GUI has the same feature in its Daily conversations
 tab, using a `YYYY-MM-DD` date field.
 
+To export several conversations together, click **Multi-select** in the desktop
+daily view. It switches to **Export selection**: drag a selection box from empty
+space in the list, use **Shift** to select a range, or **Ctrl** to add/remove
+individual rows. The selection count and preview show what will be exported.
+Selecting an agent includes its currently visible conversations; selecting both
+a group and its child exports each conversation once. Search retains matching
+selected rows and drops hidden selections. Choose **Export** to save the combined
+selection as Markdown, TXT or JSON. Changing the date clears the batch selection.
+The classic GUI also supports selecting multiple rows with Ctrl/Shift.
+
 - Dates use actual message timestamps in Beijing time (UTC+8), never file mtime
   or the conversation's start date. Cross-day chats show only that day's messages.
 - Undated messages are omitted with a read warning; dates are never guessed.

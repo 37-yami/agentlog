@@ -47,6 +47,26 @@ class TestGUISettings(unittest.TestCase):
         self.assertEqual(self.app._read_msg_count(self.path, "export.json", 1), "?")
 
 
+class TestClassicDailySelection(unittest.TestCase):
+    def test_multiple_items_are_combined_without_parent_child_duplicates(self):
+        from types import SimpleNamespace
+        from agentlog.daily import DayConversation, DayReport
+        from agentlog.gui.daily_classic import ClassicDailyView
+        from agentlog.timeutil import parse_ts
+        messages = ((parse_ts("2026-12-08T01:00:00Z"), "user", "question", ""),)
+        first = DayConversation("codex", "E:/p", "first", "s1", "local", messages)
+        second = DayConversation("workbuddy", "E:/p", "second", "s2", "local", messages)
+        report = DayReport("2026-12-08", (first, second))
+        tree = MagicMock()
+        tree.selection.return_value = ("other", "agent", "child")
+        view = SimpleNamespace(report=report, tree=tree, items={
+            "agent": report.select(agent="codex"), "child": report.select(conversation=first),
+            "other": report.select(conversation=second)})
+        self.assertEqual(ClassicDailyView.selected_report(view).conversations, (first, second))
+        tree.selection.return_value = ()
+        self.assertIsNone(ClassicDailyView.selected_report(view))
+
+
 class TestSessionView(unittest.TestCase):
     def setUp(self):
         self.app = AgentLogGUI.__new__(AgentLogGUI)

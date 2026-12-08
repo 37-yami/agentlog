@@ -1,11 +1,73 @@
 """Calendar-day explorer: agents -> conversations -> full daily messages."""
-from PyQt6.QtCore import QDate, Qt
+from PyQt6.QtCore import QDate, QItemSelection, QItemSelectionModel, QRect, Qt
 from PyQt6.QtWidgets import (QComboBox, QDateEdit, QFileDialog, QHBoxLayout, QLabel,
                              QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-                             QSplitter, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+                             QRubberBand, QSplitter, QTreeWidget, QTreeWidgetItem,
+                             QTreeWidgetItemIterator, QVBoxLayout, QWidget, QApplication)
 
 from ..daily import archive_paths, collect_day, export_day, ide_status, render_day, today
 from .i18n import tr
+
+
+class ConversationTree(QTreeWidget):
+    """Native Ctrl/Shift selection plus a visible box dragged from empty space."""
+    def __init__(self):
+        super().__init__()
+        self._box_origin = None
+        self._box_base = []
+        self._rubber_band = QRubberBand(QRubberBand.Shape.Rectangle, self.viewport())
+        self.setDragEnabled(False)
+
+    def clear(self):
+        self._box_origin = None
+        self._box_base = []
+        self._rubber_band.hide()
+        super().clear()
+
+    def mousePressEvent(self, event):
+        if (self.selectionMode() == self.SelectionMode.ExtendedSelection
+                and event.button() == Qt.MouseButton.LeftButton
+                and not self.indexAt(event.position().toPoint()).isValid()):
+            self._box_origin = event.position().toPoint()
+            additive = event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+            self._box_base = list(self.selectionModel().selectedRows()) if additive else []
+            if not additive:
+                self.clearSelection()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._box_origin is not None:
+            point = event.position().toPoint()
+            if not self._rubber_band.isVisible() and (point - self._box_origin).manhattanLength() < QApplication.startDragDistance():
+                return
+            rect = QRect(self._box_origin, point).normalized()
+            self._rubber_band.setGeometry(rect)
+            self._rubber_band.show()
+            selection = QItemSelection()
+            for index in self._box_base:
+                selection.select(index, index)
+            iterator = QTreeWidgetItemIterator(self)
+            while (item := iterator.value()) is not None:
+                if rect.intersects(self.visualItemRect(item)):
+                    index = self.indexFromItem(item)
+                    selection.select(index, index)
+                iterator += 1
+            self.selectionModel().select(selection, QItemSelectionModel.SelectionFlag.ClearAndSelect
+                                          | QItemSelectionModel.SelectionFlag.Rows)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._box_origin is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._box_origin = None
+            self._box_base = []
+            self._rubber_band.hide()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 class DailyView(QWidget):
@@ -38,6 +100,11 @@ class DailyView(QWidget):
         self.scope = QComboBox()
         self.scope.addItems([tr("导出全天"), tr("导出选中项")])
         controls.addWidget(self.scope)
+        self.multi_select = QPushButton(tr("多选"))
+        self.multi_select.setCheckable(True)
+        self.multi_select.setToolTip(tr("在空白处拖框，Shift 连选，Ctrl 增减选择。"))
+        self.multi_select.toggled.connect(self.set_multi_select)
+        controls.addWidget(self.multi_select)
         self.export_button = QPushButton(tr("导出"))
         self.export_button.clicked.connect(self.export)
         self.export_button.setEnabled(False)
@@ -50,8 +117,12 @@ class DailyView(QWidget):
         self.sources.setWordWrap(True)
         self.sources.setObjectName("Muted")
         layout.addWidget(self.sources)
+        self.selection_summary = QLabel()
+        self.selection_summary.setWordWrap(True)
+        self.selection_summary.setObjectName("Muted")
+        layout.addWidget(self.selection_summary)
         splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.tree = QTreeWidget()
+        self.tree = ConversationTree()
         self.tree.setHeaderLabels(["Agent / " + tr("对话"), tr("消息")])
         self.tree.setColumnWidth(0, 300)
         self.tree.setMinimumWidth(280)
@@ -92,6 +163,23 @@ class DailyView(QWidget):
         self.search.textChanged.connect(self.render_tree)
         self.tree.itemSelectionChanged.connect(self.show_selection)
         self.tree.itemDoubleClicked.connect(lambda item, _: self.open_record() if item.parent() else None)
+        self.scope.currentIndexChanged.connect(self.update_export_button)
+
+    def set_multi_select(self, enabled):
+        self.multi_select.setText(tr("多选") + (" ✓" if enabled else ""))
+        selected = self.tree.selectedItems()
+        self.tree.setSelectionMode(QTreeWidget.SelectionMode.ExtendedSelection if enabled
+                                   else QTreeWidget.SelectionMode.SingleSelection)
+        if enabled:
+            self.scope.setCurrentIndex(1)
+        elif selected:
+            current = self.tree.currentItem()
+            self.tree.setCurrentItem(current if current in selected else selected[0])
+        self.show_selection()
+
+    def update_export_button(self, *_):
+        report = self.report if self.scope.currentIndex() == 0 else self.selected_report()
+        self.export_button.setEnabled(bool(report and report.conversations))
 
     def reload(self, *_):
         day = self.date.date().toString("yyyy-MM-dd")
@@ -130,13 +218,17 @@ class DailyView(QWidget):
         self.window.run_job("daily", lambda: (collect_day(day), ide_status()), done)
 
     def render_tree(self, *_):
+        previous = {self._item_key(item) for item in self.tree.selectedItems()}
+        current_key = self._item_key(self.tree.currentItem())
+        if not previous and self._selected_key:
+            previous.add(("conversation", self._selected_key))
         self.tree.blockSignals(True)
         self.tree.clear()
         self.preview.clear()
         if self.report is None:
             self.tree.blockSignals(False)
             return
-        selected = None
+        selected = []
         query = self.search.text().strip().casefold()
         for agent in self.report.agents:
             conversations = [c for c in self.report.conversations if c.agent == agent
@@ -147,38 +239,53 @@ class DailyView(QWidget):
             node = QTreeWidgetItem([agent, str(sum(len(c.messages) for c in conversations))])
             node.setData(0, Qt.ItemDataRole.UserRole, ("agent", agent))
             self.tree.addTopLevelItem(node)
+            if self._item_key(node) in previous:
+                selected.append(node)
             for conversation in conversations:
                 child = QTreeWidgetItem([conversation.title, str(len(conversation.messages))])
                 child.setData(0, Qt.ItemDataRole.UserRole, ("conversation", conversation))
                 child.setToolTip(0, conversation.cwd + "\n" + conversation.source + "\n"
                                  + " - ".join(conversation.time_range) + "\n" + tr("双击打开完整记录"))
                 node.addChild(child)
-                if self._key(conversation) == self._selected_key:
-                    selected = child
+                if self._item_key(child) in previous:
+                    selected.append(child)
             node.setExpanded(True)
+        if selected:
+            current = next((item for item in selected if self._item_key(item) == current_key), selected[0])
+            self.tree.setCurrentItem(current, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
+            for item in selected if self.multi_select.isChecked() else [current]:
+                item.setSelected(True)
+        elif self.tree.topLevelItemCount() and not self.multi_select.isChecked():
+            self.tree.setCurrentItem(self.tree.topLevelItem(0))
         self.tree.blockSignals(False)
-        if self.tree.topLevelItemCount():
-            self.tree.setCurrentItem(selected or self.tree.topLevelItem(0))
-        else:
-            self.show_selection()
+        self.show_selection()
+        if not self.tree.topLevelItemCount():
             self.preview.setPlainText(tr("所选日期没有匹配的对话记录。"))
 
     def selected_report(self):
         if self.report is None:
             return None
-        item = self.tree.currentItem()
-        if item is None:
+        items = self.tree.selectedItems()
+        if not items:
             return None
-        kind, value = item.data(0, Qt.ItemDataRole.UserRole)
-        return self.report.select(agent=value) if kind == "agent" else self.report.select(conversation=value)
+        conversations = []
+        for item in items:
+            if item.parent():
+                conversations.append(item.data(0, Qt.ItemDataRole.UserRole)[1])
+            else:
+                conversations.extend(item.child(i).data(0, Qt.ItemDataRole.UserRole)[1]
+                                     for i in range(item.childCount()))
+        return self.report.select_conversations(conversations)
 
     def show_selection(self):
         report = self.selected_report()
         self.preview.setPlainText(render_day(report, "txt") if report else "")
-        item = self.tree.currentItem()
-        conversation = None
-        if report and item and item.data(0, Qt.ItemDataRole.UserRole)[0] == "conversation":
-            conversation = report.conversations[0]
+        conversation = self._conversation()
+        count = len(report.conversations) if report else 0
+        self.selection_summary.setText(tr("已选：") + str(count) + tr(" 段对话")
+                                       + (" · " + tr("在空白处拖框，Shift 连选，Ctrl 增减选择。")
+                                          if self.multi_select.isChecked() else ""))
+        self.update_export_button()
         if self.report is not None:
             self._selected_key = self._key(conversation) if conversation else None
         self.open_record_button.setEnabled(conversation is not None)
@@ -196,7 +303,9 @@ class DailyView(QWidget):
             self.segment_label.setText(text)
             self.segment_label.setToolTip("\n".join(conversation.source_files))
         else:
-            self.segment_label.setText(tr("选中一段对话，可打开完整记录及查看其他日期片段。"))
+            self.segment_label.setText(tr("当前预览包含全部选中会话。") if len(self.tree.selectedItems()) > 1
+                                       else tr("选中一段对话，可打开完整记录及查看其他日期片段。"))
+            self.segment_label.setToolTip("")
         self.conversation_dates.setEnabled(conversation is not None)
         self.conversation_dates.blockSignals(False)
 
@@ -204,14 +313,20 @@ class DailyView(QWidget):
     def _key(conversation):
         return (conversation.agent, conversation.cwd, conversation.session or conversation.title)
 
+    def _item_key(self, item):
+        if item is None:
+            return None
+        kind, value = item.data(0, Qt.ItemDataRole.UserRole)
+        return (kind, value if kind == "agent" else self._key(value))
+
     def jump_date(self, day):
         if day:
             self.date.setDate(QDate.fromString(day, "yyyy-MM-dd"))
 
     def _conversation(self):
-        item = self.tree.currentItem()
-        if item and item.parent():
-            return item.data(0, Qt.ItemDataRole.UserRole)[1]
+        items = self.tree.selectedItems()
+        if len(items) == 1 and items[0].parent():
+            return items[0].data(0, Qt.ItemDataRole.UserRole)[1]
         return None
 
     def open_record(self):

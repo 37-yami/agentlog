@@ -10,7 +10,8 @@ from unittest.mock import patch, MagicMock
 HAS_QT = importlib.util.find_spec("PyQt6") is not None
 if HAS_QT:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PyQt6.QtCore import QDate
+    from PyQt6.QtCore import QDate, QPoint, Qt
+    from PyQt6.QtTest import QTest
     from PyQt6.QtWidgets import QApplication
     from PyQt6.QtWidgets import QDialog, QPlainTextEdit
     from agentlog.daily import DayReport, DayConversation
@@ -56,6 +57,111 @@ class TestDailyGUI(unittest.TestCase):
     def load(self):
         self.window.navigate(3)
         self.jobs[-1][2]((self.report(), []))
+
+    def load_multi(self):
+        from dataclasses import replace
+        report = self.report()
+        first, other = report.conversations
+        extra = [replace(first, title="Task " + str(i), session="s" + str(i), messages=(
+                    (first.messages[0][0], "user", "question " + str(i), ""),)) for i in (3, 4)]
+        self.window.navigate(3)
+        self.jobs[-1][2]((DayReport(report.day, (first, *extra, other)), []))
+        self.window.show()
+        self.app.processEvents()
+        QTest.mouseClick(self.page.multi_select, Qt.MouseButton.LeftButton)
+        return [self.page.tree.topLevelItem(0).child(i) for i in range(3)] + [
+            self.page.tree.topLevelItem(1).child(0)]
+
+    def click_item(self, item, modifiers=Qt.KeyboardModifier.NoModifier if HAS_QT else None):
+        QTest.mouseClick(self.page.tree.viewport(), Qt.MouseButton.LeftButton, modifiers,
+                         self.page.tree.visualItemRect(item).center())
+
+    def selected_sessions(self):
+        report = self.page.selected_report()
+        return [c.session for c in report.conversations] if report else []
+
+    def test_ctrl_toggles_items_and_shift_selects_a_range(self):
+        first, middle, last, other = self.load_multi()
+        self.assertEqual(self.page.scope.currentIndex(), 1)
+        self.click_item(first)
+        self.click_item(other, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(self.selected_sessions(), ["s1", "s2"])
+        self.assertFalse(self.page.open_record_button.isEnabled())
+        self.click_item(first, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(self.selected_sessions(), ["s2"])
+        self.click_item(first)
+        self.click_item(last, Qt.KeyboardModifier.ShiftModifier)
+        self.assertEqual(self.selected_sessions(), ["s1", "s3", "s4"])
+        self.page.multi_select.setChecked(False)
+        self.assertEqual(self.selected_sessions(), ["s4"])
+
+    def test_drag_box_and_ctrl_box_union(self):
+        first, middle, last, other = self.load_multi()
+        tree = self.page.tree
+        start = QPoint(tree.viewport().width() - 8, tree.visualItemRect(other).bottom() + 35)
+        end = QPoint(45, tree.visualItemRect(middle).top() + 2)
+        self.assertFalse(tree.indexAt(start).isValid())
+        QTest.mousePress(tree.viewport(), Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(tree.viewport(), end)
+        self.assertTrue(tree._rubber_band.isVisible())
+        QTest.mouseRelease(tree.viewport(), Qt.MouseButton.LeftButton, pos=end)
+        self.assertFalse(tree._rubber_band.isVisible())
+        self.assertEqual(self.selected_sessions(), ["s3", "s4", "s2"])
+        self.click_item(first)
+        end.setY(tree.visualItemRect(last).top() + 2)
+        QTest.mousePress(tree.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, start)
+        QTest.mouseMove(tree.viewport(), end)
+        QTest.mouseRelease(tree.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, end)
+        self.assertEqual(self.selected_sessions(), ["s1", "s4", "s2"])
+
+    def test_parent_child_overlap_exports_each_conversation_once(self):
+        first, middle, last, other = self.load_multi()
+        self.page.tree.clearSelection()
+        for item in (first.parent(), first, other):
+            item.setSelected(True)
+        self.assertEqual(self.selected_sessions(), ["s1", "s3", "s4", "s2"])
+        self.assertIn("4", self.page.selection_summary.text())
+        for extension in ("json", "txt", "md"):
+            destination = Path(self.tmp.name) / ("selected." + extension)
+            with patch("agentlog.gui.daily_view.QFileDialog.getSaveFileName",
+                       return_value=(str(destination), "")):
+                self.page.export()
+            self.jobs[-1][1]()
+            content = destination.read_text(encoding="utf-8")
+            self.assertEqual(content.count("question one"), 1)
+            self.assertIn("question two", content)
+            self.assertIn("question 3", content)
+            if extension == "json":
+                self.assertEqual(len(json.loads(content)["conversations"]), 4)
+
+    def test_search_retains_visible_selection_and_never_exports_hidden_children(self):
+        first, middle, last, other = self.load_multi()
+        self.click_item(first)
+        self.click_item(middle, Qt.KeyboardModifier.ControlModifier)
+        self.page.search.setText("question 3")
+        self.assertEqual(self.selected_sessions(), ["s3"])
+        self.page.tree.topLevelItem(0).setSelected(True)
+        self.assertEqual(self.selected_sessions(), ["s3"])
+        self.page.search.setText("question two")
+        self.assertEqual(self.selected_sessions(), [])
+        self.assertFalse(self.page.export_button.isEnabled())
+        self.page.scope.setCurrentIndex(0)
+        self.assertTrue(self.page.export_button.isEnabled())
+        self.page.scope.setCurrentIndex(1)
+        self.assertFalse(self.page.export_button.isEnabled())
+        self.page.tree.topLevelItem(0).setSelected(True)
+        self.assertEqual(self.selected_sessions(), ["s2"])
+
+    def test_date_change_clears_batch_and_requires_a_new_selection(self):
+        first, middle, last, other = self.load_multi()
+        self.click_item(first)
+        self.click_item(other, Qt.KeyboardModifier.ControlModifier)
+        self.page.date.setDate(self.page.date.date().addDays(-1))
+        self.assertIsNone(self.page.selected_report())
+        self.assertFalse(self.page.export_button.isEnabled())
+        self.jobs[-1][2]((self.report(), []))
+        self.assertIsNone(self.page.selected_report())
+        self.assertFalse(self.page.export_button.isEnabled())
 
     def test_navigation_and_agent_conversation_drilldown(self):
         self.load()

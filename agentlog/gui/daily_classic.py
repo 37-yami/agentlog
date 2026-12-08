@@ -49,7 +49,7 @@ class ClassicDailyView(ttk.Frame):
         body = ttk.Panedwindow(self, orient="horizontal")
         body.pack(fill="both", expand=True, padx=10, pady=8)
         left = ttk.Frame(body)
-        self.tree = ttk.Treeview(left, columns=("messages",), show="tree headings")
+        self.tree = ttk.Treeview(left, columns=("messages",), show="tree headings", selectmode="extended")
         self.tree.heading("#0", text="Agent / 对话")
         self.tree.heading("messages", text="消息")
         self.tree.column("#0", width=280)
@@ -149,13 +149,16 @@ class ClassicDailyView(ttk.Frame):
 
     def selected_report(self):
         selection = self.tree.selection()
-        return self.items.get(selection[0]) if selection else None
+        if self.report is None or not selection:
+            return None
+        return self.report.select_conversations(c for item in selection if item in self.items
+                                                for c in self.items[item].conversations)
 
     def show_selection(self):
         report = self.selected_report()
         self.set_preview(render_day(report, "txt") if report else "")
         selected = self.tree.selection()
-        if report and selected and self.tree.parent(selected[0]):
+        if report and len(selected) == 1 and self.tree.parent(selected[0]):
             c = report.conversations[0]
             self.selection_key = c.agent, c.cwd, c.session or c.title
             self.dates["values"] = c.active_dates or (report.day,)
@@ -176,7 +179,7 @@ class ClassicDailyView(ttk.Frame):
     def open_record(self):
         report = self.selected_report()
         selected = self.tree.selection()
-        if not report or not selected or not self.tree.parent(selected[0]):
+        if not report or len(selected) != 1 or not self.tree.parent(selected[0]):
             return
         paths = archive_paths(report.conversations[0])
         if paths:
@@ -187,7 +190,7 @@ class ClassicDailyView(ttk.Frame):
     def open_raw(self):
         report = self.selected_report()
         selected = self.tree.selection()
-        if not report or not selected or not self.tree.parent(selected[0]):
+        if not report or len(selected) != 1 or not self.tree.parent(selected[0]):
             return
         paths = [Path(p) for p in report.conversations[0].source_files if Path(p).is_file()]
         if not paths:

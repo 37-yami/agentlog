@@ -83,6 +83,12 @@ class DayReport:
                        if (not agent or c.agent == agent)
                        and (conversation is None or c == conversation)))
 
+    def select_conversations(self, conversations):
+        """Union selected conversations in report order, without duplicates."""
+        keys = {(c.agent, c.cwd, c.session or c.title) for c in conversations}
+        return replace(self, conversations=tuple(c for c in self.conversations
+                       if (c.agent, c.cwd, c.session or c.title) in keys))
+
 
 def today():
     return (datetime.now(timezone.utc) + config.BJ).date().isoformat()

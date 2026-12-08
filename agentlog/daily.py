@@ -5,6 +5,7 @@ which day a message belongs to. Small old sessions remain available here too.
 """
 import json
 import os
+import re
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -292,6 +293,52 @@ def _capture_turns(group):
     return turns
 
 
+def _markdown_message(text):
+    """Keep message headings below the day/agent/conversation/message outline.
+
+    Normalize both ATX and setext headings; fenced and indented code stays code.
+    Close an unfinished fence so it cannot swallow later conversation headings.
+    """
+    parts = []  # (original line, heading level or zero, heading text)
+    fence = None
+    paragraph_start = None
+    for line in text.splitlines():
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence:
+            parts.append((line, 0, ""))
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= fence[1] and not marker[2].strip():
+                fence = None
+            paragraph_start = None
+            continue
+        if marker and (marker[1][0] == "~" or "`" not in marker[2]):
+            fence = marker[1][0], len(marker[1])
+            parts.append((line, 0, ""))
+            paragraph_start = None
+            continue
+        heading = re.match(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*)$", line)
+        if heading:
+            title = re.sub(r"[ \t]+#+[ \t]*$", "", heading[2] or "")
+            parts.append((line, len(heading[1]), title))
+            paragraph_start = None
+        elif paragraph_start is not None and re.fullmatch(r" {0,3}(?:=+|-+)[ \t]*", line):
+            title = " ".join(part[0].strip() for part in parts[paragraph_start:])
+            parts[paragraph_start:] = [(title, 1 if line.lstrip().startswith("=") else 2, title)]
+            paragraph_start = None
+        else:
+            parts.append((line, 0, ""))
+            if (not line.strip() or re.match(r"^(?: {4}|\t| {0,3}(?:>|[-+*](?:[ \t]|$)|\d+[.)][ \t]))", line)
+                    or re.fullmatch(r" {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})", line)):
+                paragraph_start = None
+            elif paragraph_start is None:
+                paragraph_start = len(parts) - 1
+    shallowest = min((level for _, level, _ in parts if level), default=1)
+    lines = ["#" * min(6, 5 + level - shallowest) + " " + title if level else line
+             for line, level, title in parts]
+    if fence:
+        lines.append(fence[0] * fence[1])
+    return "\n".join(lines)
+
+
 def render_day(report, output_format="md"):
     if output_format not in ("md", "txt", "json"):
         raise ValueError("unsupported daily export format")
@@ -323,7 +370,8 @@ def render_day(report, output_format="md"):
             if c.source_files:
                 lines.extend(["Original files:", *c.source_files, ""])
             for ts, role, text, _thinking in c.messages:
-                lines.extend([("#### " if md else "") + "[" + fmt(ts) + "] " + role, "", text, ""])
+                lines.extend([("#### " if md else "") + "[" + fmt(ts) + "] " + role, "",
+                              _markdown_message(text) if md else text, ""])
     if report.warnings:
         lines.extend(["Read warnings:", *report.warnings, ""])
     return "\n".join(lines)

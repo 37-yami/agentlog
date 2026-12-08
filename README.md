@@ -369,6 +369,8 @@ a group and its child exports each conversation once. Search retains matching
 selected rows and drops hidden selections. Choose **Export** to save the combined
 selection as Markdown, TXT or JSON. Changing the date clears the batch selection.
 The classic GUI also supports selecting multiple rows with Ctrl/Shift.
+Markdown keeps the date → agent → conversation → message outline; headings inside
+message text are nested below it, while code blocks keep their original content.
 
 - Dates use actual message timestamps in Beijing time (UTC+8), never file mtime
   or the conversation's start date. Cross-day chats show only that day's messages.

@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agentlog.capture import covered_key
-from agentlog.daily import archive_paths, collect_day, export_day, render_day, ide_status
+from agentlog.daily import archive_paths, collect_day, export_day, render_day, ide_status, DayConversation, DayReport
 from agentlog.parsers import parse_claude, parse_codebuddy, parse_codex
 from agentlog.timeutil import parse_ts
 
@@ -145,6 +145,39 @@ class TestDaily(unittest.TestCase):
                 self.assertEqual(parsed["timezone"], "Asia/Shanghai")
                 self.assertEqual(len(parsed["conversations"]), 1)
         self.assertFalse(list(self.root.glob(".agentlog-day-*")))
+
+    def test_markdown_body_headings_stay_under_the_message_for_every_agent(self):
+        text = ("## Answer section\n\n### Details\n\n# A top section\n\n"
+                "Setext section\n==============\n\nSetext subsection\n---------------\n\n"
+                "```markdown\n# literal code heading\n## another literal heading\n```\n\n"
+                "~~~text\n## tilde-fenced code\n~~~\n\n    # indented code\n\n\\# escaped heading")
+        ts = parse_ts("2026-12-08T01:00:00Z")
+        report = DayReport("2026-12-08", tuple(
+            DayConversation(agent, "E:/p", "Task " + agent, agent, "local transcript",
+                            ((ts, "assistant", text, ""),)) for agent in ("codebuddy", "codex", "opencode")))
+        content = render_day(report)
+        self.assertNotIn("\n## Answer section", content)
+        self.assertNotIn("\n### Details", content)
+        self.assertNotIn("Setext section\n====", content)
+        self.assertIn("\n##### A top section", content)
+        self.assertIn("\n##### Setext section", content)
+        self.assertIn("\n###### Setext subsection", content)
+        self.assertEqual(content.count("```markdown\n# literal code heading\n## another literal heading\n```"), 3)
+        self.assertEqual(content.count("~~~text\n## tilde-fenced code\n~~~"), 3)
+        self.assertIn("    # indented code", content)
+        self.assertIn("\\# escaped heading", content)
+        for agent in report.agents:
+            self.assertIn("\n## " + agent + "\n", content)
+            self.assertIn("\n### Task " + agent + "\n", content)
+        self.assertIn(text, render_day(report, "txt"))
+        self.assertEqual(json.loads(render_day(report, "json"))["conversations"][0]["messages"][0]["text"], text)
+
+    def test_unfinished_and_long_code_fences_cannot_break_the_next_message(self):
+        from agentlog.daily import _markdown_message
+        text = "````markdown\n# literal\n```\n## still code"
+        self.assertEqual(_markdown_message(text), text + "\n````")
+        text = "~~~\n# literal\n~~~~\n\nReal heading\n------------"
+        self.assertEqual(_markdown_message(text), "~~~\n# literal\n~~~~\n\n##### Real heading")
 
     def test_read_errors_are_visible_and_missing_dates_are_not_guessed(self):
         self.transcript("claude", [{"type": "user", "cwd": "E:/p", "message": {

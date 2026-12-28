@@ -67,8 +67,7 @@ agent_logs/<agent>/_thinking/<文件>.md  # 包含思考内容
 
 - Python 3.8+(已在 3.13 测试),**仅用标准库**——不需要 `pip install`。
 - **Windows**:开机自启使用个人 **启动文件夹** 里的快捷方式(无需管理员权限)。
-- **Linux / WSL**:要求 systemd(WSL 需启用 systemd)。开机自启使用
-  **systemd 用户服务**,后台启动、单实例锁、进程管理均已适配。
+- **Linux / WSL** 优先使用 systemd 用户服务。缺少 systemd 的容器支持打开交互式终端时自动启动。
 
 ## 安装与使用
 
@@ -93,9 +92,11 @@ python agentlog.py install
 > `Run` 键。
 
 > **Linux/WSL**:同样的命令(`python3 agentlog.py once/install/...`)。
-> `install` 会写入 systemd 用户服务 `~/.config/systemd/user/agentlog.service`
-> 并开启 linger,WSL 需在 `/etc/wsl.conf` 启用 systemd(`[boot]
-> systemd=true` 后 `wsl --shutdown` 重启生效)。
+Linux 上运行一次 `python3 agentlog.py install`，再用 `python3 agentlog.py status` 查看启动方式。
+
+- **systemd** 安装用户服务并尝试开启 linger。启用 linger 后，系统启动时即可运行。否则可能需要登录。
+- **AutoDL 等容器** 若 systemd 不可用，安装命令会在 `~/.bashrc` 和 Bash 登录配置文件中加入启动命令。使用 Zsh 时也会配置 `~/.zshrc`。开机后首次打开交互式终端就会启动守护，之后打开新终端也会检查守护状态。执行 `uninstall` 可移除这些配置。
+- **无人登录时启动** 若实例支持每次开机执行脚本，把安装时输出的绝对路径启动命令添加到该脚本。仅使用终端启动方式时，打开终端前代理不可用。
 
 ## 命令
 

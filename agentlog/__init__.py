@@ -35,7 +35,7 @@ from .winapi import (run_cmd, pythonw_exe, read_pid, is_running,
                      startup_lnk_path, autostart_blocked,
                      set_startup_approved, systemctl_user,
                      SYSTEMD_UNIT_PATH)
-from .cli import (main, cmd_start, cmd_stop, cmd_status, cmd_install,
+from .cli import (main, linux_autostart, cmd_start, cmd_stop, cmd_status, cmd_install,
                   cmd_uninstall, cmd_gui_shortcut, cmd_route, build_icon)
 
 # Underscore-prefixed names kept for backward compatibility with the GUI /

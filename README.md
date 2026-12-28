@@ -78,9 +78,8 @@ You can ...
 - Python 3.8+ (tested on 3.13), **standard library only** — no `pip install`.
 - **Windows**: auto-start uses a shortcut in your personal **Startup folder**
   (no admin needed).
-- **Linux / WSL**: systemd required (WSL: enable it in `/etc/wsl.conf`).
-  Auto-start uses a **systemd user service**; background start, single-
-  instance lock and process management are all adapted.
+- **Linux / WSL** uses a systemd user service when available. Containers
+  without systemd can start the daemon when an interactive shell opens.
 
 ## Install & run
 
@@ -97,8 +96,18 @@ python agentlog.py install
 ```
 
 That is it. The daemon polls every 5 seconds; idle CPU is ~0. On Linux/WSL
-the same commands work with `python3`; `install` writes the systemd user
-service `~/.config/systemd/user/agentlog.service` and enables lingering.
+the same commands work with `python3`. Run `python3 agentlog.py status` to
+see which startup method was configured.
+
+- With systemd, `install` enables the user service and requests lingering
+  for unattended boot. Without lingering, login may be required.
+- In containers such as AutoDL without systemd, `install` adds a marked
+  command to `~/.bashrc`, the Bash login profile and, when applicable,
+  `~/.zshrc`. Opening an interactive shell starts a stopped daemon.
+  `uninstall` removes the marked lines.
+- For startup before login, add the absolute command printed by the installer
+  to the platform's per-boot script if available. With shell startup alone,
+  the proxy is unavailable until you open a terminal.
 
 > **Why a Startup-folder shortcut and not the registry `Run` key?**
 > Some machines run a startup manager (e.g. Lenovo's "smart" services) that

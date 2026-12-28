@@ -112,7 +112,17 @@ def acquire_run_lock():
 def read_pid():
     try:
         with open(PID_FILE, encoding="utf-8") as fh:
-            return int(fh.read().strip())
+            pid = int(fh.read().strip())
+        if pid <= 0:
+            return None
+        # Containers can reuse a saved PID for a different process on boot.
+        if sys.platform.startswith("linux") and os.path.isdir("/proc/self"):
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                args = fh.read().rstrip(b"\0").split(b"\0")
+            if b"run" not in args or not any(os.path.basename(arg) in (b"agentlog.py", b"agentlog")
+                                              for arg in args):
+                return None
+        return pid
     except (OSError, ValueError):
         return None
 

@@ -1,5 +1,8 @@
 """Command line interface: argparse plus all cmd_* actions."""
 import argparse
+import shlex
+import tempfile
+from pathlib import Path
 import os
 import sys
 import time
@@ -83,9 +86,7 @@ def cmd_status():
     running = is_running(pid)
     print(f"running: {running}" + (f" (pid {pid})" if pid else ""))
     if os.name != "nt":
-        rc = systemctl_user("is-enabled", "agentlog.service")
-        print("autostart: " + ("enabled (systemd)" if rc == 0
-                               else "disabled (run `install` to enable)"))
+        print("autostart:", linux_autostart() or "disabled")
     elif os.path.exists(startup_lnk_path()):
         state = ("BLOCKED (disabled via StartupApproved; re-run install "
                  "or re-tick the GUI checkbox to fix)" if autostart_blocked()
@@ -120,13 +121,16 @@ def _del_autostart():
 
 
 def _systemd_unit(script, exe):
+    def quote(path):
+        return '"' + path.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
+
     return (
         "[Unit]\n"
         "Description=agentlog - capture CLI agent conversations\n"
         "After=network.target\n"
         "\n"
         "[Service]\n"
-        f"ExecStart={exe} {script} run\n"
+        f"ExecStart=:{quote(exe)} {quote(script)} run\n"
         "Restart=on-failure\n"
         "RestartSec=5\n"
         "\n"
@@ -135,35 +139,103 @@ def _systemd_unit(script, exe):
     )
 
 
+_HOOK_MARK = " # agentlog managed startup"
+
+
+def _shell_profiles():
+    home = Path.home()
+    return [home / name for name in (".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc")]
+
+
+def _update_profile(profile, command=None):
+    """Replace only our marked line, preserving unrelated bytes and symlinks."""
+    path = profile.resolve()
+    original = path.read_bytes() if path.exists() else b""
+    lines = [line for line in original.splitlines(keepends=True)
+             if not line.rstrip(b"\r\n").endswith(_HOOK_MARK.encode())]
+    content = b"".join(lines)
+    if command:
+        if content and not content.endswith(b"\n"):
+            content += b"\n"
+        content += (command + _HOOK_MARK + "\n").encode()
+    if content == original:
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        temporary = Path(tmp.name)
+        tmp.write(content)
+    try:
+        if path.exists():
+            temporary.chmod(path.stat().st_mode & 0o777)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def linux_autostart():
+    for profile in _shell_profiles():
+        if profile.is_file() and _HOOK_MARK.encode() in profile.read_bytes():
+            return "enabled (interactive shell, not boot)"
+    if systemctl_user("show-environment") == 0 and systemctl_user("is-enabled", "agentlog.service") == 0:
+        return "enabled (systemd user service)"
+    return None
+
+
+def _install_systemd(script):
+    if not os.path.isdir("/run/systemd/system"):
+        return False
+    linger, _, _ = run_cmd(["loginctl", "enable-linger", str(os.getuid())])
+    for _ in range(20 if linger == 0 else 1):
+        if systemctl_user("show-environment") == 0:
+            break
+        time.sleep(0.5)
+    else:
+        return False
+    os.makedirs(SYSTEMD_UNIT_DIR, exist_ok=True)
+    with open(SYSTEMD_UNIT_PATH, "w", encoding="utf-8") as fh:
+        fh.write(_systemd_unit(script, sys.executable))
+    if (systemctl_user("daemon-reload") != 0
+            or systemctl_user("enable", "--now", "agentlog.service") != 0):
+        return False
+    print(f"systemd user service enabled: {SYSTEMD_UNIT_PATH}")
+    if linger != 0:
+        print("Could not enable lingering. Startup may require login.")
+    return True
+
+
+def _install_shell(script):
+    command = shlex.join([sys.executable, script, "start"])
+    # Noninteractive SSH commands must stay silent. Redirect stdin so start
+    # never prompts to restart an already running daemon.
+    hook = f'case $- in *i*) {command} </dev/null >/dev/null 2>&1 || : ;; esac'
+    bashrc, bash_profile, bash_login, profile, zshrc = _shell_profiles()
+    login = next((p for p in (bash_profile, bash_login, profile) if p.exists()), profile)
+    targets = [bashrc, login]
+    if zshrc.exists() or os.environ.get("SHELL", "").endswith("/zsh"):
+        targets.append(zshrc)
+    for path in targets:
+        _update_profile(path, hook)
+    print("systemd unavailable. Auto-start on interactive shell, not at boot:")
+    print(", ".join(map(str, targets)))
+    print("For unattended startup, use this command in a platform boot hook:")
+    print(command + " </dev/null")
+    if not is_running(read_pid()):
+        cmd_start()
+
+
 def cmd_install():
     exe = pythonw_exe()
     script = os.path.join(HERE, "agentlog.py")
     if os.name != "nt":
-        # POSIX: systemd user service is the autostart channel (works in WSL
-        # when systemd is enabled; enable lingering so it survives a closed
-        # terminal session and starts the user manager when needed).
         try:
-            os.makedirs(SYSTEMD_UNIT_DIR, exist_ok=True)
-            with open(SYSTEMD_UNIT_PATH, "w", encoding="utf-8") as fh:
-                fh.write(_systemd_unit(script, sys.executable))
-            run_cmd(["loginctl", "enable-linger",
-                     os.environ.get("USER", "") or str(os.getuid())])
-            # First-time linger activation can take seconds before the user
-            # manager answers; wait for it instead of failing silently.
-            for _ in range(20):
-                if systemctl_user("show-environment") == 0:
-                    break
-                time.sleep(0.5)
-            systemctl_user("daemon-reload")
-            if systemctl_user("enable", "--now", "agentlog.service") == 0:
-                print(f"autostart enabled via systemd user service: {SYSTEMD_UNIT_PATH}")
-            else:
-                print("systemd service enabled but start failed; check: "
-                      "systemctl --user status agentlog.service")
-        except Exception as e:
-            print("could not enable systemd service:", e)
-            print("start it manually:  nohup python3 agentlog.py run &")
-        cmd_start()
+            installed = _install_systemd(script)
+        except OSError as exc:
+            print("Could not install systemd service:", exc)
+            installed = False
+        if installed:
+            for profile in _shell_profiles():
+                _update_profile(profile)
+        else:
+            _install_shell(script)
         return
     # A .lnk in the per-user Startup folder is the primary autostart channel:
     # it needs no admin and survives most Run-key sweeps by OEM startup
@@ -193,6 +265,8 @@ def cmd_install():
 
 def cmd_uninstall():
     if os.name != "nt":
+        for profile in _shell_profiles():
+            _update_profile(profile)
         # Stop/disable the service FIRST: its Restart=on-failure would
         # resurrect a daemon killed by cmd_stop().
         systemctl_user("disable", "--now", "agentlog.service")

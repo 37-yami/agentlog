@@ -1181,7 +1181,7 @@ class DesktopWindow(QMainWindow):
         try:
             if os.name == "nt":
                 return os.path.exists(core.startup_lnk_path()) and not core.autostart_blocked()
-            return core._systemctl_user("is-enabled", "agentlog.service") == 0
+            return bool(core.linux_autostart())
         except Exception:
             return False
 

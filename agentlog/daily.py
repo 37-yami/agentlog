@@ -31,6 +31,7 @@ class DayConversation:
     source_files: tuple = ()
     active_dates: tuple = ()
     client: str = ""
+    archive_stem: str = ""
 
     @property
     def time_range(self):
@@ -46,7 +47,9 @@ def archive_paths(conversation, output_root=None):
         sid = conversation.session
         short = (sid[4:] if sid.startswith("ses_") else sid)[:8]
         stems.append(base + "-" + short)  # older per-session exports
-    if conversation.source.startswith("API proxy") or covered_key(conversation.agent, conversation.cwd) in collect_capture_groups():
+    if conversation.archive_stem:
+        stems = [conversation.archive_stem]
+    elif conversation.source.startswith("API proxy") or covered_key(conversation.agent, conversation.cwd) in collect_capture_groups():
         stems = [base] + stems  # routed project archives include native fallback turns
     roots = [Path(output_root or config.OUTPUT_ROOT) / conversation.agent,
              Path(config.HERE) / "exports" / conversation.agent]
@@ -173,12 +176,12 @@ def _collect_report(selected_day, agent):
     conversations, warnings = [], []
     merged = {}
 
-    def add(name, cwd, title, sid, source, messages, source_files=(), client=""):
+    def add(name, cwd, title, sid, source, messages, source_files=(), client="", archive_stem=""):
         if agent and name != agent:
             return
         cwd = norm_cwd(cwd) or "(unknown)"
         # Keep a stable original title when available, even for cross-day chats.
-        title = clean_title(title) or first_user_title(messages) or sid or "Conversation"
+        title = (title if archive_stem else clean_title(title)) or first_user_title(messages) or sid or "Conversation"
         undated = sum(m[0] is None and m[1] in ("user", "assistant") and bool(m[2]) for m in messages)
         if undated:
             warnings.append("%s: %d messages without timestamps omitted" % (name, undated))
@@ -190,7 +193,7 @@ def _collect_report(selected_day, agent):
         # A real session ID takes precedence over the display title.
         key = name, cwd, sid or title
         if key not in merged:
-            merged[key] = [title, sid or "", source, [], set(), set(), set()]
+            merged[key] = [title, sid or "", source, [], set(), set(), set(), archive_stem]
         merged[key][3].extend(items)
         merged[key][4].update(os.path.abspath(p) for p in source_files)
         merged[key][5].update(m[0].date().isoformat() for m in messages if m[0] is not None
@@ -210,8 +213,9 @@ def _collect_report(selected_day, agent):
             continue
         if watch.get("source") == "opencode_db":
             try:
-                for (cwd, title), group in collect_opencode_groups().items():
-                    add(name, cwd, title, "", "OpenCode SQLite", group["msgs"], group.get("source_files", ()))
+                for sid, group in collect_opencode_groups().items():
+                    add(name, group["cwd"], group["title"], sid, "OpenCode SQLite",
+                        group["msgs"], group["source_files"], archive_stem=group["stem"])
             except Exception as exc:
                 warnings.append(name + ": " + str(exc))
             continue
@@ -236,9 +240,18 @@ def _collect_report(selected_day, agent):
             ts, user, answer = turn["ts"], turn.get("user", ""), turn.get("assistant", "")
             matches = [(value, i) for value in candidates for i, m in enumerate(value[3])
                        if user and m[1] == "user" and _same_text(m[2], user)]
-            if not matches and answer:
+            # A fork can copy a question and its exact timestamp. The proxy
+            # cannot choose between those sessions from the question alone.
+            shared_question = name == "opencode" and len({value[1] for value, _ in matches}) > 1
+            if shared_question:
+                matches = [(value, i) for value, i in matches
+                           if answer and any(_same_text(value[3][j][2], answer)
+                                             for j in _turn_answers(value[3], i)[1])]
+                if len({value[1] for value, _ in matches}) > 1:
+                    continue  # the copied answer already exists in both histories
+            elif not matches:
                 matches = [(value, i) for value in candidates for i, m in enumerate(value[3])
-                           if m[1] == "assistant" and _same_text(m[2], answer)]
+                           if answer and m[1] == "assistant" and _same_text(m[2], answer)]
             if not matches:
                 messages = ([(ts, "user", user, "")] if user else []) + (
                     [(ts, "assistant", answer, "")] if answer else [])
@@ -250,8 +263,7 @@ def _collect_report(selected_day, agent):
             if messages[index][1] == "user":
                 original = messages[index]
                 messages[index] = original[0], "user", user, ""
-                stop = next((i for i in range(index + 1, len(messages)) if messages[i][1] == "user"), len(messages))
-                answers = [i for i in range(index + 1, stop) if messages[i][1] == "assistant"]
+                stop, answers = _turn_answers(messages, index)
                 if answer:
                     target = next((i for i in answers if _same_text(messages[i][2], answer)), answers[-1] if answers else None)
                     if target is None:
@@ -265,20 +277,26 @@ def _collect_report(selected_day, agent):
             value[4].update(os.path.abspath(p) for p in group.get("source_files", ()))
             value[5].update(m[0].date().isoformat() for m in messages)
 
-    for (name, cwd, identity), (title, sid, source, messages, files, days, clients) in merged.items():
+    for (name, cwd, identity), (title, sid, source, messages, files, days, clients, archive_stem) in merged.items():
         unique = {(m[0], m[1], m[2]): m for m in messages if selected_day is None or m[0].date() == selected_day}
         if not unique:
             continue
         ordered = tuple(sorted(unique.values(), key=lambda m: m[0]))
         conversations.append(DayConversation(name, cwd, title, sid, source, ordered,
                                               tuple(sorted(files)), tuple(sorted(days)),
-                                              codex_client_label(clients) if name == "codex" else ""))
+                                              codex_client_label(clients) if name == "codex" else "",
+                                              archive_stem))
     conversations.sort(key=lambda c: (c.agent, c.messages[0][0], c.title))
     return DayReport(selected_day.isoformat() if selected_day else "", tuple(conversations), tuple(warnings))
 
 
 def _same_text(left, right):
     return " ".join(left.split()) == " ".join(right.split())
+
+
+def _turn_answers(messages, index):
+    stop = next((i for i in range(index + 1, len(messages)) if messages[i][1] == "user"), len(messages))
+    return stop, [i for i in range(index + 1, stop) if messages[i][1] == "assistant"]
 
 
 def _capture_turns(group):

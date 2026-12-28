@@ -1105,7 +1105,7 @@ class AgentLogGUI:
                 "", "end",
                 values=(getattr(row, "agent_label", agent), project, conv_title or "", sid_short,
                         start_time, update_time, msg_count),
-                tags=(full_sid, directory, conv_title or "", agent))
+                tags=(full_sid, directory, conv_title or "", agent, getattr(row, "archive_stem", "")))
         self._apply_session_sort()
         if sessions:
             self.session_empty.place_forget()
@@ -1185,10 +1185,13 @@ class AgentLogGUI:
         # conversation group named path_tail(cwd) + "-" + title; legacy
         # layouts (per-session / untitled merge) are tried as fallbacks.
         tail = core.path_tail(cwd)
-        wanted_stems = set()
-        if conv_title:
-            wanted_stems.add(f"{tail}-{conv_title}")
-        wanted_stems.update((tail, tail + "-" + sid_short))
+        archive_stem = tags[4] if len(tags) > 4 else ""
+        if archive_stem:
+            wanted_stems = {archive_stem}
+        else:
+            wanted_stems = {tail, tail + "-" + sid_short}
+            if conv_title:
+                wanted_stems.add(f"{tail}-{conv_title}")
 
         # Search for matching file in the agent directory
         agent_dir = os.path.join(OUTPUT_ROOT, agent)

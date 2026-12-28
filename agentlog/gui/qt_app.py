@@ -1014,7 +1014,8 @@ class DesktopWindow(QMainWindow):
         row = self.session_table.item(rows[0].row(), 0).data(Qt.ItemDataRole.UserRole)
         tail = core.path_tail(row[8])
         sid = (row[7][4:] if row[7].startswith("ses_") else row[7])[:8]
-        stems = {tail, tail + "-" + sid, tail + "-" + row[2]}
+        archive_stem = getattr(row, "archive_stem", "")
+        stems = {archive_stem} if archive_stem else {tail, tail + "-" + sid, tail + "-" + row[2]}
         match = next((item.path for item in self.files if item.agent.casefold() == row[0].casefold()
                       and Path(item.name).stem in stems), None)
         return match
@@ -1211,7 +1212,12 @@ class DesktopWindow(QMainWindow):
         self.service_title.setText(tr('●  守护运行中') if running else tr('○  守护已停止'))
         self.service_title.setStyleSheet("color: " + self.tokens["positive" if running else "muted"] + ";")
         self.service_note.setText(tr('代理连接正常 · 自动归档') if proxy else tr('代理未连接') if running else tr('启动后自动记录对话'))
-        self.service_description.setText(f"{tr('进程 ')}{pid} · {tr('代理连接正常') if proxy else tr('代理未连接，请检查服务')}" if running else {tr('服务已停止，手动扫描仍可使用。')})
+        if running:
+            proxy_status = tr('代理连接正常') if proxy else tr('代理未连接，请检查服务')
+            description = f"{tr('进程 ')}{pid} · {proxy_status}"
+        else:
+            description = tr('服务已停止，手动扫描仍可使用。')
+        self.service_description.setText(description)
         self.start_button.setEnabled(not running)
         self.stop_button.setEnabled(running)
         self.restart_button.setEnabled(running)

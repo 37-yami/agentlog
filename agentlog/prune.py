@@ -99,10 +99,9 @@ def _collect_source_groups(agents=None, include_db=True,
                 if failures is not None:
                     failures.add(agent)
                 continue
-            for (cwd, gtitle), g in collected.items():
-                stem = f"{path_tail(cwd)}-{gtitle}"
-                groups[(agent, stem)] = (f"opencode-db:grp:{cwd}|{gtitle}",
-                                         g["tupdate"] / 1000.0,
+            for g in collected.values():
+                stem = g["stem"]
+                groups[(agent, stem)] = (g["key"], g["tupdate"] / 1000.0,
                                          len(g["msgs"]), g["msgs"])
                 live_stems.setdefault(agent, set()).add(stem)
         else:

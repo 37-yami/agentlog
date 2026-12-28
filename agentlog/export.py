@@ -119,17 +119,20 @@ def exports_fallback(agent):
 
 
 def write_export(agent, cwd, sid, start, msgs, key, mtime, size, state,
-                 include_thinking=False, output_formats=None, title=None, client=None):
+                 include_thinking=False, output_formats=None, title=None, client=None,
+                 stem=None):
     """Dedupe + render + write one conversation export. Shared by the file
     parser and the opencode SQLite ingestion. `title` (already cleaned) is
     appended to the filename so each conversation group of one project gets
-    its own file."""
+    its own file. An explicit stem lets a caller name the file separately
+    from the session ID recorded in its contents."""
     if output_formats is None:
         output_formats = config.OUTPUT_FORMATS
 
     prev = state.get(key)
     if (prev and prev.get("mtime") == mtime and prev.get("size") == size
-            and (prev.get("pruned") or prev.get("client") == client)):
+            and (prev.get("pruned") or (prev.get("client") == client
+                 and (stem is None or prev.get("stem") == stem)))):
         return False  # unchanged
 
     if not msgs:
@@ -159,6 +162,8 @@ def write_export(agent, cwd, sid, start, msgs, key, mtime, size, state,
         sid_clean = sid[4:] if sid.startswith("ses_") else sid
         sid_short = sid_clean[:8] if len(sid_clean) > 8 else sid_clean
         base_name = f"{base_name}-{sid_short}"
+    if stem is not None:
+        base_name = stem
     written_paths = []
 
     for fmt_key in output_formats:
@@ -187,6 +192,8 @@ def write_export(agent, cwd, sid, start, msgs, key, mtime, size, state,
 
     if written_paths:
         state[key] = {"mtime": mtime, "size": size, "out": written_paths[0], "client": client}
+        if stem is not None:
+            state[key]["stem"] = stem
         tag = "(thinking)" if include_thinking else ""
         from .daemon import log
         log(f"[write] {agent} {tag} -> {', '.join(os.path.basename(p) for p in written_paths)} ({len(msgs)} msgs)")

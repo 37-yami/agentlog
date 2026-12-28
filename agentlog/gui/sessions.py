@@ -7,16 +7,17 @@ import sqlite3
 from datetime import datetime
 
 from .. import extract as _extract
-from ..opencode_db import FORK_SUFFIX_RE, opencode_db_path
+from ..opencode_db import collect_opencode_groups, opencode_db_path
 from ..parsers import AGENTS, iter_transcript_sources, parse_transcript, transcript_mtime
 from ..timeutil import parse_ts
 
 # (agent, project, title, sid_short, start_time, update_time, msg_count, full_sid, cwd)
 class Session(tuple):
     """Keep the nine-field tuple API, with a separate display-only client."""
-    def __new__(cls, fields, client=""):
+    def __new__(cls, fields, client="", archive_stem=""):
         obj = super().__new__(cls, fields)
         obj.client = client
+        obj.archive_stem = archive_stem
         return obj
 
     @property
@@ -30,74 +31,27 @@ def collect_sessions(sel_agent="全部", search_key=""):
     agents_set = set()
 
     # 1. opencode sessions from the SQLite database
-    db_path = opencode_db_path()
-    if db_path and os.path.exists(db_path):
+    if opencode_db_path():
         try:
-            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-            cur = con.cursor()
-            # sid -> (directory, title, tcreate, tupdate, source); v2 wins
+            db_sessions = collect_opencode_groups()
+        except (OSError, sqlite3.Error):
             db_sessions = {}
-            try:
-                cur.execute("""
-                    SELECT id, directory, title, time_created, time_updated
-                    FROM session_v2
-                    WHERE directory IS NOT NULL AND parent_id IS NULL
-                """)
-                for sid, directory, title, tcreate, tupdate in cur.fetchall():
-                    db_sessions[sid] = (directory, title, tcreate, tupdate, "v2")
-            except sqlite3.OperationalError:
-                pass
-            try:
-                cur.execute("""
-                    SELECT id, directory, title, time_created, time_updated
-                    FROM session
-                    WHERE directory IS NOT NULL AND parent_id IS NULL
-                """)
-                for sid, directory, title, tcreate, tupdate in cur.fetchall():
-                    if sid not in db_sessions:
-                        db_sessions[sid] = (directory, title, tcreate, tupdate, "legacy")
-            except sqlite3.OperationalError:
-                pass
-
-            for sid, (directory, title, tcreate, tupdate, src) in \
-                    sorted(db_sessions.items(), key=lambda kv: -(kv[1][3] or kv[1][2] or 0)):
-                if not directory:
-                    continue
-                sid_clean = sid[4:] if sid.startswith("ses_") else sid
-                sid_short = sid_clean[:8] if len(sid_clean) > 8 else sid_clean
-                conv_title = _extract.clean_title(
-                    FORK_SUFFIX_RE.sub("", (title or "").strip()))
-
-                start_dt = parse_ts(tcreate)
-                update_dt = parse_ts(tupdate)
-                start_time = start_dt.strftime("%Y-%m-%d %H:%M") if start_dt else "unknown"
-                update_time = update_dt.strftime("%Y-%m-%d %H:%M") if update_dt else "unknown"
-
-                cur2 = con.cursor()
-                if src == "v2":
-                    cur2.execute("SELECT COUNT(*) FROM session_message "
-                                 "WHERE session_id=? AND type IN ('user','assistant')", (sid,))
-                else:
-                    cur2.execute("SELECT COUNT(*) FROM message WHERE session_id=?", (sid,))
-                msg_count = cur2.fetchone()[0]
-                if msg_count == 0:
-                    continue
-
-                agent = "opencode"
-                agents_set.add(agent)
-                if sel_agent != "全部" and agent != sel_agent:
-                    continue
-                if search_key:
-                    if (search_key not in directory.lower()
-                            and search_key not in (conv_title or "").lower()
-                            and search_key not in sid_short.lower()
-                            and search_key not in agent.lower()):
-                        continue
-                sessions.append((agent, directory, conv_title, sid_short,
-                                 start_time, update_time, msg_count, sid, directory))
-            con.close()
-        except Exception:
-            pass
+        for sid, group in db_sessions.items():
+            directory, title = group["cwd"], group["title"]
+            sid_short = (sid[4:] if sid.startswith("ses_") else sid)[:8]
+            start_dt = parse_ts(group["tcreate"])
+            update_dt = parse_ts(group["tupdate"])
+            start_time = start_dt.strftime("%Y-%m-%d %H:%M") if start_dt else "unknown"
+            update_time = update_dt.strftime("%Y-%m-%d %H:%M") if update_dt else "unknown"
+            agent = "opencode"
+            agents_set.add(agent)
+            if sel_agent != "全部" and agent != sel_agent:
+                continue
+            if search_key and not any(search_key in value.lower()
+                                      for value in (directory, title, sid, agent)):
+                continue
+            sessions.append(Session((agent, directory, title, sid_short, start_time, update_time,
+                                     len(group["msgs"]), sid, directory), archive_stem=group["stem"]))
 
     # 2. All configured JSONL agents, including Codex and custom entries.
     for watch in AGENTS:

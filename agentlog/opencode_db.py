@@ -8,10 +8,21 @@ from . import config
 from .capture import covered_key, norm_cwd
 from .config import DROP_PRE_TOOL_ASSISTANT
 from .export import cleanup_exports, write_export
-from .extract import clean_title, first_user_title, is_probe, should_prune
+from .extract import clean_title, first_user_title, is_probe
 from .timeutil import parse_ts, path_tail
 
-FORK_SUFFIX_RE = re.compile(r"\s*\(fork\s*#\d+\)\s*$")
+FORK_SUFFIX_RE = re.compile(r"\s*[（(]fork\s*#\d+[）)]\s*$", re.IGNORECASE)
+
+
+def opencode_title(title, msgs):
+    title = (title or "").strip()
+    fork = FORK_SUFFIX_RE.search(title)
+    if fork:
+        suffix = fork[0].strip()
+        limit = max(1, 40 - len(suffix) - 1)
+        base = clean_title(title[:fork.start()], limit) or first_user_title(msgs, limit)
+        return f"{base} {suffix}".strip()
+    return clean_title(title) or first_user_title(msgs) or "Untitled"
 
 
 def log(msg):
@@ -152,9 +163,7 @@ def _read_session_v2_messages(con, sid):
 
 
 def collect_opencode_groups(strict=False):
-    """Collect all opencode conversations from the SQLite database into
-    groups: (cwd, title) -> {"msgs": [deduped, chronological], "tcreate",
-    "tupdate"}. Shared by the export ingestion and the manual prune."""
+    """Collect OpenCode conversations keyed by SQLite session ID."""
     dbp = opencode_db_path()
     if not dbp:
         return {}
@@ -166,93 +175,76 @@ def collect_opencode_groups(strict=False):
             raise
         return {}
     try:
-        cur = con.cursor()
-        # Sub-agent sessions (parent_id set, e.g. @explore tasks) are internal
-        # chatter - the task prompt shows up as a fake "user" message - so only
-        # top-level sessions are exported. sid -> [directory, title, tcreate, tupdate, src]
         sessions = {}
-        try:
-            cur.execute("SELECT id, directory, title, time_created, time_updated "
-                        "FROM session WHERE parent_id IS NULL")
-            for sid, directory, title, tcreate, tupdate in cur.fetchall():
-                sessions[sid] = [directory, title, tcreate, tupdate, "legacy"]
-        except sqlite3.OperationalError as e:
-            if strict and "no such table" not in str(e).lower():
-                raise
-            log(f"[opencode-db] legacy session table unavailable: {e}")
-        try:
-            cur.execute("SELECT id, directory, title, time_created, time_updated "
-                        "FROM session_v2 WHERE parent_id IS NULL")
-            for sid, directory, title, tcreate, tupdate in cur.fetchall():
-                sessions[sid] = [directory, title, tcreate, tupdate, "v2"]
-        except sqlite3.OperationalError as e:
-            if strict and "no such table" not in str(e).lower():
-                raise
-        # Aggregate per (project, conversation): opencode's UI lets one project
-        # run several parallel conversations (browser-like tabs), each with its
-        # own title, while forks/compactions clone the history under a new
-        # session id with the SAME title (plus a "(fork #N)" suffix). Grouping
-        # by the suffix-stripped title therefore merges exactly one
-        # conversation and keeps parallel tabs as separate exports.
-        groups = {}
-        for sid, (cwd, title, tcreate, tupdate, src) in sessions.items():
-            if not cwd:
+        # v2 supersedes legacy data for any session present in both tables.
+        for table, reader in (("session", _read_legacy_session_messages),
+                              ("session_v2", _read_session_v2_messages)):
+            try:
+                rows = con.execute(f"SELECT id, directory, title, time_created, time_updated, "
+                                   f"parent_id FROM {table}").fetchall()
+            except sqlite3.OperationalError as e:
+                if strict and "no such table" not in str(e).lower():
+                    raise
                 continue
-            cwd = norm_cwd(cwd)  # 'E:/a' vs 'E:\\a' must aggregate together
-            if src == "v2":
-                msgs = _read_session_v2_messages(con, sid)
-            else:
-                msgs = _read_legacy_session_messages(con, sid)
+            for sid, cwd, title, created, updated, parent in rows:
+                sessions[sid] = cwd, title, created, updated, parent, reader
+
+        groups = {}
+        for sid, (cwd, title, created, updated, parent, reader) in sorted(
+                sessions.items(), key=lambda entry: (entry[1][2] or 0, entry[0])):
+            # Parent IDs normally identify internal subagents. Also accept a
+            # fork title when a database stores a link to its original session.
+            if not cwd or (parent and not FORK_SUFFIX_RE.search(title or "")):
+                continue
+            cwd = norm_cwd(cwd)
+            msgs = reader(con, sid)
             if not msgs or is_probe(msgs):
                 continue
-            base_title = FORK_SUFFIX_RE.sub("", (title or "").strip())
-            gtitle = clean_title(base_title) or first_user_title(msgs)
-            if not gtitle:
-                continue
-            g = groups.setdefault((cwd, gtitle),
-                                  {"msgs": [], "tupdate": 0, "tcreate": None,
-                                   "source_files": [os.path.abspath(dbp)]})
-            g["msgs"].extend(msgs)
-            g["tupdate"] = max(g["tupdate"], tupdate or tcreate or 0)
-            if tcreate and (g["tcreate"] is None or tcreate < g["tcreate"]):
-                g["tcreate"] = tcreate
-        for g in groups.values():
-            seen = set()
-            uniq = []
-            for ts, role, text, thinking in g["msgs"]:
-                k = (ts, role, text)
-                if k in seen:
-                    continue
-                seen.add(k)
-                uniq.append((ts, role, text, thinking))
-            uniq.sort(key=lambda m: (m[0] is None, m[0]))
-            g["msgs"] = uniq
+            title = opencode_title(title, msgs)
+            groups[sid] = {"cwd": cwd, "title": title, "tcreate": created,
+                           "tupdate": updated or created or 0,
+                           "msgs": sorted(msgs, key=lambda m: (m[0] is None, m[0])),
+                           "source_files": [os.path.abspath(dbp)],
+                           "key": f"opencode-db:session:{sid}",
+                           "stem": f"{path_tail(cwd)}-{title}"}
+
+        # Keep existing readable filenames when possible. Disambiguate titles
+        # that collide after truncation, sanitization or case folding.
+        reserved = {g["stem"].casefold() for g in groups.values()}
+        used = set()
+        for sid, g in groups.items():
+            stem = g["stem"]
+            if stem.casefold() in used:
+                stem = f"{stem}-{sid}"
+                while stem.casefold() in reserved or stem.casefold() in used:
+                    stem = f"{stem}-{sid}"
+            g["stem"] = stem
+            used.add(stem.casefold())
         return groups
     finally:
         con.close()
 
 
 def ingest_opencode_db(watch, state):
-    """Export one merged file per opencode conversation group (see
-    collect_opencode_groups for the grouping rules)."""
+    """Export one file per OpenCode session, including forked sessions."""
     agent = watch["agent"]
     groups = collect_opencode_groups()
     if not groups:
         return
-    keep = {}
-    for (cwd, gtitle), g in groups.items():
-        # proxy capture takes precedence for covered projects
-        if covered_key(agent, cwd) in state.get("_capture_covered", {}):
-            continue
-        key = f"opencode-db:grp:{cwd}|{gtitle}"
-        stem = f"{path_tail(cwd)}-{gtitle}"
-        write_export(agent, cwd, None, parse_ts(g["tcreate"]), g["msgs"],
-                     key, g["tupdate"] / 1000.0, len(g["msgs"]), state,
-                     title=gtitle,
+    for sid, g in groups.items():
+        mtime, size = g["tupdate"] / 1000.0, len(g["msgs"])
+        if g["key"] not in state and g["stem"] == f'{path_tail(g["cwd"])}-{g["title"]}':
+            legacy = state.get(f'opencode-db:grp:{g["cwd"]}|{g["title"]}', {})
+            if legacy.get("pruned") and (legacy.get("mtime"), legacy.get("size")) == (mtime, size):
+                state[g["key"]] = legacy.copy()
+        # Proxy archives aggregate by project and cannot identify fork sessions.
+        write_export(agent, g["cwd"], sid, parse_ts(g["tcreate"]), g["msgs"],
+                     g["key"], mtime, size, state,
+                     stem=g["stem"],
                      include_thinking=config.INCLUDE_THINKING,
                      output_formats=config.OUTPUT_FORMATS)
-        keep.setdefault(cwd, set()).add(stem)
-    for cwd in {c for (c, _t) in groups}:
+    keep = {g["stem"] for g in groups.values()}
+    for cwd in {g["cwd"] for g in groups.values()}:
         if covered_key(agent, cwd) in state.get("_capture_covered", {}):
             continue
-        cleanup_exports(agent, cwd, keep.get(cwd, set()), log=log)
+        cleanup_exports(agent, cwd, keep, log=log)

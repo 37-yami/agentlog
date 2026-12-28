@@ -5,9 +5,14 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from agentlog import config
-from agentlog.capture import covered_key
+from agentlog.capture import covered_key, norm_cwd
+from agentlog.daily import archive_paths, collect_history
+from agentlog.gui.sessions import collect_sessions
+from agentlog.prune import _collect_source_groups
 from agentlog.opencode_db import ingest_opencode_db, _read_session_v2_messages
 
 CWD = "E:/lab/proj"  # forward slashes on purpose: must normalize
@@ -101,18 +106,19 @@ class TestIngestOpencodeDb(unittest.TestCase):
         config.MIN_MESSAGES = self.old_min
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_forks_merge_tabs_split_probes_skip(self):
+    def test_forks_split_and_rewrite_a_previous_merged_archive(self):
         con = _make_db(self.db)
-        # 主会话 + 两个 fork (同 title, 带 fork 后缀) -> 合并
+        # Each fork has its own session ID and a copy of earlier messages.
         con.execute("INSERT INTO session VALUES (?,?,?,?,?,?)",
                     ("ses_aaaa1", CWD, "分析任务", 1000, 5000, None))
         _add_message(con, "ses_aaaa1", "m1", "user", "问题", 1000)
         _add_message(con, "ses_aaaa1", "m2", "assistant", "回答", 1100)
+        _add_message(con, "ses_aaaa1", "m-main", "assistant", "original only", 1400)
         con.execute("INSERT INTO session VALUES (?,?,?,?,?,?)",
-                    ("ses_bbbb1", CWD, "分析任务 (fork #1)", 1200, 9000, None))
+                    ("ses_bbbb1", CWD, "分析任务 (fork #1)", 1200, 9000, "ses_aaaa1"))
         _add_message(con, "ses_bbbb1", "m3", "user", "问题", 1000)  # 克隆历史
         _add_message(con, "ses_bbbb1", "m4", "assistant", "回答", 1100)
-        _add_message(con, "ses_bbbb1", "m5", "assistant", "fork 后的新回答", 1300)
+        _add_message(con, "ses_bbbb1", "m5", "assistant", "fork continued", 1300)
         # 同项目另一个 tab (不同 title) -> 独立文件
         con.execute("INSERT INTO session VALUES (?,?,?,?,?,?)",
                     ("ses_cccc1", CWD, "另一个任务", 2000, 6000, None))
@@ -135,23 +141,47 @@ class TestIngestOpencodeDb(unittest.TestCase):
         con.commit()
         con.close()
 
-        state = {}
-        ingest_opencode_db({"agent": "opencode"}, state)
-        odir = os.path.join(config.OUTPUT_ROOT, "opencode")
-        files = sorted(os.listdir(odir))
-        self.assertEqual(files, sorted(["lab-proj-另一个任务.md",
-                                        "lab-proj-分析任务.md",
-                                        "lab-proj-叙述任务.md"]))
-        main = open(os.path.join(odir, "lab-proj-分析任务.md"),
-                    encoding="utf-8").read()
-        self.assertEqual(main.count("User"), 1)      # fork 克隆去重
-        self.assertIn("fork 后的新回答", main)
-        narr = open(os.path.join(odir, "lab-proj-叙述任务.md"),
-                    encoding="utf-8").read()
-        self.assertNotIn("我去看看", narr)            # 工具叙述丢弃
-        self.assertIn("最终回答", narr)
+        odir = Path(config.OUTPUT_ROOT) / "opencode"
+        odir.mkdir(parents=True)
+        groups = self.odb.collect_opencode_groups()
+        main = odir / (groups["ses_aaaa1"]["stem"] + ".md")
+        fork = odir / (groups["ses_bbbb1"]["stem"] + ".md")
+        main.write_text("previously merged", encoding="utf-8")
+        old_key = f'opencode-db:grp:{norm_cwd(CWD)}|{groups["ses_aaaa1"]["title"]}'
+        state = {old_key: {"mtime": 9.0, "size": 4, "out": str(main)}}
+        watch = {"agent": "opencode", "source": "opencode_db"}
+        ingest_opencode_db(watch, state)
+        self.assertEqual(len(list(odir.iterdir())), 4)
+        main_text = main.read_text(encoding="utf-8")
+        fork_text = fork.read_text(encoding="utf-8")
+        self.assertIn("ses_aaaa1", main_text)
+        self.assertIn("original only", main_text)
+        self.assertNotIn("fork continued", main_text)
+        self.assertNotIn("previously merged", main_text)
+        self.assertIn("ses_bbbb1", fork_text)
+        self.assertIn("fork continued", fork_text)
+        self.assertNotIn("original only", fork_text)
+        self.assertEqual(fork_text.count("User"), 1)
+        self.assertIn("(fork #1)", fork.name)
+        self.assertEqual(set(groups), {"ses_aaaa1", "ses_bbbb1", "ses_cccc1", "ses_ffff1"})
+        self.assertEqual(len(groups["ses_ffff1"]["msgs"]), 1)
+        main_mtime = main.stat().st_mtime_ns
+        ingest_opencode_db(watch, state)
+        self.assertEqual(main.stat().st_mtime_ns, main_mtime)
 
-    def test_covered_suppresses(self):
+        with patch("agentlog.gui.sessions.opencode_db_path", return_value=self.db):
+            rows, _ = collect_sessions("opencode", "fork #1")
+        self.assertEqual([(row[7], row.archive_stem) for row in rows], [("ses_bbbb1", fork.stem)])
+        with patch("agentlog.daily.load_agents", return_value=[watch]), \
+                patch("agentlog.daily.collect_capture_groups", return_value={}):
+            report = collect_history()
+        conv = next(c for c in report.conversations if c.session == "ses_bbbb1")
+        self.assertTrue(conv.title.endswith("(fork #1)"))
+        self.assertEqual(archive_paths(conv), (str(fork),))
+        prune_groups, _ = _collect_source_groups([watch], include_capture=False)
+        self.assertEqual(prune_groups["opencode", fork.stem][0], "opencode-db:session:ses_bbbb1")
+
+    def test_covered_project_still_gets_native_session_archive(self):
         con = _make_db(self.db)
         con.execute("INSERT INTO session VALUES (?,?,?,?,?,?)",
                     ("ses_aaaa1", CWD, "分析任务", 1000, 5000, None))
@@ -161,7 +191,35 @@ class TestIngestOpencodeDb(unittest.TestCase):
         con.close()
         state = {"_capture_covered": {covered_key("opencode", CWD): True}}
         ingest_opencode_db({"agent": "opencode"}, state)
-        self.assertFalse(os.path.isdir(os.path.join(config.OUTPUT_ROOT, "opencode")))
+        self.assertEqual(len(list((Path(config.OUTPUT_ROOT) / "opencode").iterdir())), 1)
+
+    def test_v2_same_title_forks_with_long_titles_and_shared_id_prefix(self):
+        con = _make_db(self.db)
+        con.executescript("""
+            CREATE TABLE session_v2 AS SELECT * FROM session WHERE 0;
+            CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT,
+                                          seq INTEGER, time_created INTEGER, data TEXT);
+        """)
+        title = "A" * 50 + " (fork #1)"
+        ids = ("ses_12345678a", "ses_12345678b")
+        for i, sid in enumerate(ids):
+            con.execute("INSERT INTO session_v2 VALUES (?,?,?,?,?,?)",
+                        (sid, CWD, title, 1000 + i, 5000, None))
+            con.execute("INSERT INTO session_message VALUES (?,?,?,?,?,?)",
+                        (f"m{i}", sid, "user", 0, 2000, json.dumps({"text": f"question {i}"})))
+        con.commit()
+        con.close()
+
+        groups = self.odb.collect_opencode_groups()
+        self.assertEqual(tuple(groups), ids)
+        self.assertTrue(all(g["title"].endswith("(fork #1)") for g in groups.values()))
+        self.assertEqual(len({g["stem"] for g in groups.values()}), 2)
+        ingest_opencode_db({"agent": "opencode"}, {})
+        for i, sid in enumerate(ids):
+            archive = Path(config.OUTPUT_ROOT) / "opencode" / (groups[sid]["stem"] + ".md")
+            text = archive.read_text(encoding="utf-8")
+            self.assertIn(f"question {i}", text)
+            self.assertNotIn(f"question {1 - i}", text)
 
 
 if __name__ == "__main__":

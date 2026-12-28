@@ -9,6 +9,23 @@ from unittest.mock import MagicMock, patch
 from agentlog.gui.app import AgentLogGUI
 
 
+class TestDesktopServiceStatus(unittest.TestCase):
+    def test_stopping_daemon_keeps_start_available(self):
+        try:
+            from agentlog.gui.qt_app import DesktopWindow
+        except ModuleNotFoundError as exc:
+            if exc.name == "PyQt6":
+                self.skipTest("PyQt6 is optional")
+            raise
+
+        window = MagicMock()
+        for running in (False, True, False):
+            DesktopWindow.status_loaded(window, (123 if running else None, running, running))
+            self.assertIsInstance(window.service_description.setText.call_args.args[0], str)
+            window.start_button.setEnabled.assert_called_with(not running)
+            window.stop_button.setEnabled.assert_called_with(running)
+
+
 class TestGUISettings(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="agentlog-gui-")

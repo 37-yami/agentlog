@@ -118,6 +118,29 @@ def exports_fallback(agent):
     return d
 
 
+def same_text(path, text):
+    """Compare the exact bytes produced by a native UTF-8 text write."""
+    try:
+        size = os.path.getsize(path)
+        if size < len(text):
+            return False
+        data = text.replace("\n", os.linesep).encode("utf-8")
+        if size != len(data):
+            return False
+        with open(path, "rb") as fh:
+            return fh.read() == data
+    except OSError:
+        return False
+
+
+def _write_changed(path, text):
+    if same_text(path, text):
+        return False
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return True
+
+
 def write_export(agent, cwd, sid, start, msgs, key, mtime, size, state,
                  include_thinking=False, output_formats=None, title=None, client=None,
                  stem=None):
@@ -129,9 +152,12 @@ def write_export(agent, cwd, sid, start, msgs, key, mtime, size, state,
     if output_formats is None:
         output_formats = config.OUTPUT_FORMATS
 
+    output_formats = list(output_formats)
     prev = state.get(key)
     if (prev and prev.get("mtime") == mtime and prev.get("size") == size
             and (prev.get("pruned") or (prev.get("client") == client
+                 and prev.get("formats", ["md"]) == output_formats
+                 and prev.get("thinking", False) == include_thinking
                  and (stem is None or prev.get("stem") == stem)))):
         return False  # unchanged
 
@@ -164,6 +190,7 @@ def write_export(agent, cwd, sid, start, msgs, key, mtime, size, state,
         base_name = f"{base_name}-{sid_short}"
     if stem is not None:
         base_name = stem
+    paths = []
     written_paths = []
 
     for fmt_key in output_formats:
@@ -172,9 +199,7 @@ def write_export(agent, cwd, sid, start, msgs, key, mtime, size, state,
         out_path = os.path.join(out_dir, fname)
         text = render(agent, cwd, sid, start, msgs, include_thinking, fmt_key, client)
         try:
-            with open(out_path, "w", encoding="utf-8") as fh:
-                fh.write(text)
-            written_paths.append(out_path)
+            changed = _write_changed(out_path, text)
         except OSError:
             # Fallback directory
             fallback_dir = exports_fallback(agent)
@@ -183,17 +208,24 @@ def write_export(agent, cwd, sid, start, msgs, key, mtime, size, state,
                 os.makedirs(fallback_dir, exist_ok=True)
             out_path = os.path.join(fallback_dir, fname)
             try:
-                with open(out_path, "w", encoding="utf-8") as fh:
-                    fh.write(text)
-                written_paths.append(out_path)
+                changed = _write_changed(out_path, text)
             except OSError as e3:
                 from .daemon import log
                 log(f"[write-error] {out_path}: {e3}")
+                continue
+        paths.append(out_path)
+        if changed:
+            written_paths.append(out_path)
 
-    if written_paths:
-        state[key] = {"mtime": mtime, "size": size, "out": written_paths[0], "client": client}
+    if paths and len(paths) == len(output_formats):
+        state[key] = {"mtime": mtime, "size": size, "out": paths[0], "client": client}
+        if output_formats != ["md"]:
+            state[key]["formats"] = output_formats
+        if include_thinking:
+            state[key]["thinking"] = True
         if stem is not None:
             state[key]["stem"] = stem
+    if written_paths:
         tag = "(thinking)" if include_thinking else ""
         from .daemon import log
         log(f"[write] {agent} {tag} -> {', '.join(os.path.basename(p) for p in written_paths)} ({len(msgs)} msgs)")

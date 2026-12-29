@@ -75,10 +75,9 @@ def load_agents():
     return result
 
 
-def iter_transcript_sources(watch):
-    """Use the same discovery and exclusion rules for exports and the GUI."""
+def iter_transcript_paths(watch):
+    """Discover files without reading session metadata."""
     seen = set()
-    codex_copies = {}
     for pattern in watch["globs"]:
         for path in glob.iglob(pattern, recursive=True):
             key = os.path.normcase(os.path.abspath(path))
@@ -86,17 +85,24 @@ def iter_transcript_sources(watch):
                                   for p in path.replace("\\", "/").split("/")):
                 continue
             seen.add(key)
-            if watch["parser"] is parse_codex:
-                sid, priority, source = codex_identity(path, watch.get("client_overrides"))
-                if sid:
-                    try:
-                        stat = os.stat(path)
-                    except OSError:
-                        continue
-                    rank = priority, stat.st_mtime_ns, stat.st_size
-                    codex_copies.setdefault(sid, []).append((rank, path))
+            yield path
+
+
+def iter_transcript_sources(watch):
+    """Use the same discovery and exclusion rules for exports and the GUI."""
+    codex_copies = {}
+    for path in iter_transcript_paths(watch):
+        if watch["parser"] is parse_codex:
+            sid, priority, source = codex_identity(path, watch.get("client_overrides"))
+            if sid:
+                try:
+                    stat = os.stat(path)
+                except OSError:
                     continue
-            yield (path,)
+                rank = priority, stat.st_mtime_ns, stat.st_size
+                codex_copies.setdefault(sid, []).append((rank, path))
+                continue
+        yield (path,)
     for copies in codex_copies.values():
         yield tuple(path for rank, path in sorted(copies, reverse=True))
 

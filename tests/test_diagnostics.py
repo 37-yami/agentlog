@@ -71,6 +71,29 @@ class TestRuntimeState(_RuntimeFixture):
         state.start()
         self.addCleanup(state.stop)
 
+    def test_idle_poll_skips_reads_and_unchanged_scans_skip_writes(self):
+        daemon.save_state({"entry": {"size": 1}})
+        path = Path(self.tmp.name) / "a.jsonl"
+        watches = [{"agent": name, "globs": [str(path.with_name(name + ".jsonl"))]}
+                   for name in ("a", "b")]
+        with patch.object(daemon, "AGENTS", watches), patch.object(daemon, "CAPTURE_DIR", str(self.path.parent / "capture")), \
+                patch.object(daemon, "ingest_capture"), patch.object(daemon, "ingest_jsonl_agent") as ingest, \
+                patch.object(daemon, "save_state") as save:
+            snapshot = daemon.poll_changes(None)
+            self.assertEqual(ingest.call_count, 2)
+            with patch.object(daemon, "load_state") as read:
+                self.assertIs(daemon.poll_changes(snapshot), snapshot)
+                read.assert_not_called()
+            path.write_text("{}", encoding="utf-8")
+            snapshot = daemon.poll_changes(snapshot)
+            self.assertEqual(ingest.call_count, 3)
+            self.assertEqual(ingest.call_args.args[0], watches[0])
+            Path(self.state_path).write_text('{"external": {"pruned": true}}', encoding="utf-8")
+            daemon.poll_changes(snapshot)
+            self.assertEqual(ingest.call_count, 5)
+            self.assertTrue(ingest.call_args.args[1]["external"]["pruned"])
+            save.assert_not_called()
+
     def test_reset_preserves_prune_markers_and_reads_fresh_state_each_scan(self):
         marker = {"mtime": 1, "size": 2, "pruned": True, "out": None}
         daemon.save_state({"pruned": marker, "render-cache": {"mtime": 2}})

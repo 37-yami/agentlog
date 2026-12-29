@@ -202,6 +202,14 @@ class TestDaily(unittest.TestCase):
             statuses = ide_status()
         self.assertTrue(any(a == "trae" and s == "unreadable" for a, s, p in statuses))
 
+    def test_repeat_export_skips_temporary_file(self):
+        path = self.root / "same.md"
+        report = collect_day("2026-12-03")
+        export_day(report, path)
+        with patch("tempfile.NamedTemporaryFile") as create:
+            self.assertEqual(export_day(report, path), str(path))
+            create.assert_not_called()
+
     def test_failed_export_preserves_existing_file(self):
         path = self.root / "existing.md"
         path.write_text("old export", encoding="utf-8")

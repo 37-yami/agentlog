@@ -126,6 +126,8 @@ def load_settings(path):
 
 def save_settings(path, changes):
     data = load_settings(path)
+    if data == {**data, **changes}:
+        return
     data.update(changes)
     temporary = str(path) + ".tmp"
     with open(temporary, "w", encoding="utf-8") as handle:

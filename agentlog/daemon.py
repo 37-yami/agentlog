@@ -1,5 +1,7 @@
 """Daemon: scan orchestration, JSONL ingestion and the watch loop."""
 import json
+import glob
+from copy import deepcopy
 import os
 import time
 import tempfile
@@ -12,7 +14,8 @@ from .config import (LOG_FILE, POLL_SECONDS,
                      STATE_FILE)
 from .export import cleanup_exports, write_export
 from .extract import clean_title, first_user_title, is_probe
-from .opencode_db import ingest_opencode_db
+from .opencode_db import ingest_opencode_db, opencode_db_path
+from .parsers import iter_transcript_paths
 from .parsers import AGENTS, iter_transcript_sources, parse_transcript, transcript_mtime
 from .clients import codex_client_label
 from .timeutil import fmt, path_tail
@@ -42,9 +45,9 @@ def save_state(state):
     temporary = None
     try:
         with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(STATE_FILE), prefix=".agentlog-state-",
-                                         encoding="utf-8", delete=False) as fh:
+                                         encoding="utf-8", errors="backslashreplace", delete=False) as fh:
             temporary = fh.name
-            json.dump(state, fh)
+            json.dump(state, fh, ensure_ascii=False, separators=(",", ":"))
         os.replace(temporary, STATE_FILE)
     except OSError:
         log("[state] unable to save state", "ERROR", exc_info=True)
@@ -60,7 +63,7 @@ def state_transaction():
         yield
 
 
-def scan_and_save(reset=False):
+def scan_and_save(reset=False, changed=None, expected_stamp=None):
     """Read fresh state under the same lock used by manual cleanup.
 
     A daemon must not overwrite a GUI's prune markers with its old in-memory
@@ -68,11 +71,59 @@ def scan_and_save(reset=False):
     """
     with state_transaction():
         state = load_state()
+        original = deepcopy(state)
         if reset:
             state = {key: value for key, value in state.items()
                      if isinstance(value, dict) and value.get("pruned")}
-        scan_once(state)
-        save_state(state)
+        if reset or changed is None or _stamp(STATE_FILE) != expected_stamp:
+            scan_once(state)
+        else:
+            scan_once(state, changed)
+        if state != original:
+            save_state(state)
+        return _stamp(STATE_FILE)
+
+
+def _stamp(path):
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino
+
+
+def _sources(watch):
+    if watch.get("source") == "opencode_db":
+        db = opencode_db_path()
+        return {db + ext: _stamp(db + ext) for ext in ("", "-wal", "-journal")} if db else {}
+    return {path: _stamp(path) for path in iter_transcript_paths(watch)}
+
+
+def poll_changes(previous):
+    """Keep only metadata in memory. Periodically retry transient scan failures."""
+    now = time.monotonic()
+    try:
+        sources = {w["agent"]: _sources(w) for w in AGENTS}
+        captures = {p: _stamp(p) for p in glob.iglob(
+            os.path.join(glob.escape(CAPTURE_DIR), "*", "*.jsonl"))}
+        shared = (_stamp(STATE_FILE), _stamp(CAPTURE_DIR), captures,
+                  _stamp(os.path.join(config.HERE, "agents.json")))
+    except OSError:
+        scan_and_save()
+        return None
+    changed = None
+    if previous:
+        deadline, old_shared, old_sources = previous
+        if now < deadline and shared == old_shared:
+            changed = {name for name, files in sources.items() if files != old_sources.get(name)}
+            if not changed:
+                return previous
+    if changed is None:
+        deadline = now + 300
+    # Take the state stamp under the transaction lock so a later GUI prune
+    # always invalidates this snapshot, even if it happens just after a scan.
+    stamp = scan_and_save(changed=changed, expected_stamp=shared[0])
+    return deadline, (stamp, *shared[1:]), sources
 
 
 def collect_jsonl_groups(watch, errors=None):
@@ -176,12 +227,16 @@ def start_proxy_thread():
     log(f"[proxy] listening on http://127.0.0.1:{PROXY_PORT}")
 
 
-def scan_once(state):
+def scan_once(state, changed=None):
+    covered = state.get("_capture_covered")
     try:
         ingest_capture(state)
     except Exception as e:
         log(f"[capture error] {e}")
     for watch in AGENTS:
+        if (changed is not None and watch["agent"] not in changed
+                and covered == state.get("_capture_covered")):
+            continue
         if watch.get("source") == "opencode_db":
             try:
                 ingest_opencode_db(watch, state)
@@ -197,11 +252,13 @@ def scan_once(state):
 def run_loop():
     log("daemon started")
     start_proxy_thread()
+    previous = None
     try:
         while True:
             try:
-                scan_and_save()
+                previous = poll_changes(previous)
             except Exception:
+                previous = None
                 log("[scan] scan cycle failed", "ERROR", exc_info=True)
             time.sleep(POLL_SECONDS)
     except KeyboardInterrupt:

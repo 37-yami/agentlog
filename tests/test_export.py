@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from agentlog import config, daemon
 from agentlog.capture import covered_key
@@ -31,6 +32,20 @@ class ExportBase(unittest.TestCase):
 
 
 class TestWriteExport(ExportBase):
+    def test_rebuild_writes_only_missing_format(self):
+        args = ("claude", "E:/lab/proj", None, None, self.msgs(), "k", 1.0, 2)
+        write_export(*args, {}, output_formats=["md"])
+        md = os.path.join(config.OUTPUT_ROOT, "claude", "lab-proj.md")
+        os.utime(md, (1000000000, 1000000000))
+        with patch.object(daemon, "log") as log:
+            self.assertTrue(write_export(*args, {}, output_formats=["md", "json"]))
+            self.assertNotIn(".md", log.call_args.args[0])
+            self.assertIn(".json", log.call_args.args[0])
+            log.reset_mock()
+            self.assertFalse(write_export(*args, {}, output_formats=["md", "json"]))
+            log.assert_not_called()
+        self.assertEqual(os.path.getmtime(md), 1000000000)
+
     def test_title_names_file(self):
         state = {}
         write_export("claude", "E:\\lab\\proj", None, None, self.msgs(),
@@ -55,8 +70,13 @@ class TestWriteExport(ExportBase):
         self.assertFalse(write_export("claude", "E:\\x", None, None,
                                       self.msgs(), "k", 1.0, 2, state,
                                       output_formats=["md"]))
-        self.assertTrue(write_export("claude", "E:\\x", None, None,
+        self.assertFalse(write_export("claude", "E:\\x", None, None,
                                      self.msgs(), "k", 2.0, 2, state,
+                                     output_formats=["md"]))
+        changed = self.msgs()
+        changed[-1] = (changed[-1][0], "assistant", "b", "")
+        self.assertTrue(write_export("claude", "E:\\x", None, None,
+                                     changed, "k", 3.0, 2, state,
                                      output_formats=["md"]))
 
 

@@ -106,6 +106,8 @@ class AgentLogGUI:
 
     def _save_gui_cfg(self, **kv):
         cfg = self._load_gui_cfg()
+        if cfg == {**cfg, **kv}:
+            return
         cfg.update(kv)
         try:
             with open(GUI_CFG + ".tmp", "w", encoding="utf-8") as fh:

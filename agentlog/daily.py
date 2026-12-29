@@ -11,6 +11,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from . import config
+from .export import same_text
 from .capture import collect_capture_groups, covered_key, norm_cwd
 from .extract import clean_title, first_user_title
 from .opencode_db import collect_opencode_groups
@@ -399,6 +400,8 @@ def export_day(report, path, output_format=None):
     path = Path(path)
     output_format = output_format or path.suffix.lower().lstrip(".")
     content = render_day(report, output_format)
+    if same_text(path, content):
+        return str(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Write atomically; a failed write leaves a previous export intact.
     import tempfile

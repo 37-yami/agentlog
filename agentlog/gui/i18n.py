@@ -346,6 +346,8 @@ def save_lang(lang):
         if os.path.exists(GUI_CFG):
             with open(GUI_CFG, encoding="utf-8") as fh:
                 cfg = json.load(fh)
+        if cfg.get("lang") == lang:
+            return
         cfg["lang"] = lang
         with open(GUI_CFG, "w", encoding="utf-8") as fh:
             json.dump(cfg, fh, ensure_ascii=False, indent=2)
